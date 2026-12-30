@@ -1,0 +1,6 @@
+# Real node list (MACs, hostnames, users) stays local; nodes.conf.example is the template
+nodes.conf
+*.bak
+__pycache__/
+muster.version
+muster.source

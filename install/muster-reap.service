@@ -1,0 +1,8 @@
+[Unit]
+Description=Muster: power this machine off if it has been idle long enough
+
+[Service]
+Type=oneshot
+User=@USER@
+Environment="MUSTER_CONF=@MUSTER_DIR@/nodes.conf"
+ExecStart="@MUSTER_DIR@/muster" reap --apply

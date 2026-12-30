@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Test stand-in for ping: a host with $MUSTER_TEST_DIR/off/<host> does not answer.
+host=${@: -1}; [ ! -e "${MUSTER_TEST_DIR:-/nonexistent}/off/$host" ]

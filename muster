@@ -1,0 +1,1273 @@
+#!/usr/bin/env bash
+# muster - wake nodes, check availability, claim them for multi-server jobs.
+# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
+# Add --json to wake, status, claim, release, list for machine-readable output (one JSON object on stdout).
+# Exit codes: 0 ok | 1 not available (claimed, or release refused) | 2 usage or config error | 4 node unreachable / wake timeout
+set -u
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+CONF="${MUSTER_CONF:-$DIR/nodes.conf}"
+BUSY_LOAD="${MUSTER_BUSY_LOAD:-1.0}"     # load1 above this => "busy"
+WAKE_TIMEOUT="${MUSTER_WAKE_TIMEOUT:-300}"
+SSH_PORT="${MUSTER_SSH_PORT:-22}"        # only used to tell "off" from "up but not answering ping"
+SSH="ssh ${MUSTER_SSH_OPTS:--o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new}"
+# Claim lives on the node: /tmp/muster.claim (a directory, so creating it is atomic) holding `info` =
+# "owner job start ttl". Every change to it happens under flock on /tmp/muster.lock, so two callers cannot both win.
+
+# --json is ours only before a literal "--" (after it, it belongs to the command that `run` starts)
+JSON=0; _args=(); _dd=0
+for _a in "$@"; do
+  if [ $_dd -eq 0 ] && [ "$_a" = "--json" ]; then JSON=1; continue; fi
+  [ "$_a" = "--" ] && _dd=1
+  _args+=("$_a")
+done
+if [ ${#_args[@]} -gt 0 ]; then set -- "${_args[@]}"; else set --; fi
+
+jesc(){ local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/ }; printf '%s' "$s"; }
+js(){ printf '"%s"' "$(jesc "$1")"; }
+
+die(){
+  if [ $JSON -eq 1 ]; then printf '{"ok":false,"error":%s}\n' "$(js "$*")"; else echo "muster: $*" >&2; fi
+  exit 2
+}
+# The help needs no nodes.conf, so a new machine can read it too.
+usage(){
+  sed -n '2,5p' "$0"
+  cat <<'EOF'
+#
+# Examples (node1 and node2 are names from nodes.conf; see usage.md for every command):
+#   muster status                          who is off, idle, busy or claimed
+#   muster wake node1                      power it on and wait for ssh
+#   muster run node1,node2 -- ./job.sh     wake, claim, run the job, release
+#   muster claim node1 -j render -t 3600   keep node1 for an hour
+#   muster release node1                   give it back (someone else's claim: muster release -f node1)
+#
+# A video card marked as faulty:
+#   muster flags                           which machines are flagged, why, and each flag's id
+#   muster unflag node1 f1234              clear that one flag (node1 must be on: muster wake node1)
+#   muster unflag node1 --all              clear every flag on node1
+#   muster flag node1 --gpu 0 --reason "hung under load"    mark a card (--gpu number: muster profile node1)
+EOF
+}
+case ${1:-} in ""|help|-h|--help) usage; exit 2;; esac
+
+# No nodes.conf yet. Only a person at a terminal running a real command is asked where the list is (`init`, below);
+# a program (--json, whoami, the app hook, no terminal, MUSTER_NO_PROMPT=1) gets the same error as always, never a prompt.
+BOOT=0
+if [ ! -r "$CONF" ] && [ "${1:-}" != init ]; then
+  if [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && [ $JSON -eq 0 ] && [ -z "${MUSTER_NO_PROMPT:-}" ] && [ -n "${1:-}" ] && [ "${1:-}" != whoami ]; then BOOT=1
+  else die "no config at $CONF (copy nodes.conf.example, or run: muster init PATH-or-OWNER/REPO)"; fi
+fi
+
+# safe <text> [maxlen]: keep only characters that cannot break a remote shell line or the space-separated claim file
+safe(){ local s=${1//[^A-Za-z0-9._:@\/=+-]/_}; printf '%s' "${s:0:${2:-40}}"; }
+# MUSTER_CALLER: the name of the PC that is calling through a gateway (the Windows shim and muster_client.py set it), so that claims
+# and status say who really asked and not the gateway's own name. OLD_OWNER is what such claims used to be made under: still ours.
+CALLER="$(safe "${MUSTER_CALLER:-}" 30)"
+# MUSTER_OWNER_USER: the user part of that name (native Windows mode sets the gateway's, so both ways claim as one)
+ME="${MUSTER_OWNER_USER:-$(id -un)}"
+OWNER="$(safe "$ME@${CALLER:-$(hostname)}" 60)"
+OLD_OWNER="$(safe "$ME@$(hostname)" 60)"
+
+# node_get <name> -> sets MAC HOST USER
+node_get(){
+  local l; l=$(awk -v n="$1" '$1==n && $0!~/^#/ {print; exit}' "$CONF")
+  [ -n "$l" ] || die "unknown node: $1"
+  local rest=""; read -r _ MAC HOST USER rest <<<"$l"; USER="${USER:-$(id -un)}"; HOST="${HOST:-$1}"; NAME=$1
+  # optional key=value columns after the four fixed ones: prio=<int> (higher is picked first), wol=yes|no, poweroff=<idle minutes, 0 = never>
+  # the word `down` = out of service: Muster leaves the machine alone entirely (not listed, woken, claimed, used or powered off)
+  PRIO=0; WOL=yes; POWEROFF=0; DOWN=0; NODEOS=linux; local kv   # os=windows: see acquire --os
+  for kv in $rest; do case $kv in prio=*) PRIO=${kv#prio=};; wol=*) WOL=${kv#wol=};; os=*) NODEOS=${kv#os=};; poweroff=*) POWEROFF=${kv#poweroff=};; down) DOWN=1;; esac; done
+  [[ $PRIO =~ ^-?[0-9]+$ ]] || PRIO=0
+  [[ $POWEROFF =~ ^[0-9]+$ ]] || POWEROFF=0
+  find_self
+}
+# find_self: SELF=1 if this machine is the node just read (its address or MAC is one of ours). MUSTER_SELF=<name|none> overrides (tests).
+find_self(){
+  SELF=0
+  if [ -n "${MUSTER_SELF:-}" ]; then [ "$MUSTER_SELF" = "$NAME" ] && SELF=1; return; fi
+  local ips; ips=${MUSTER_MY_IPS:-$(ip -4 -o addr 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')}
+  if getent ahostsv4 "$HOST" 2>/dev/null | awk '{print $1}' | grep -qxFf <(echo "$ips"); then SELF=1; return; fi
+  local m; m=$(printf '%s' "$MAC" | tr 'A-Z' 'a-z')
+  cat /sys/class/net/*/address 2>/dev/null | grep -qxF "$m" && SELF=1
+}
+all_nodes_every(){ awk '$1!~/^#/ && NF {print $1}' "$CONF"; }
+all_nodes(){ awk '$1!~/^#/ && NF { d=0; for(i=5;i<=NF;i++) if($i=="down") d=1; if(!d) print $1 }' "$CONF"; }   # in service only
+# NW: width of the machine-name column in tables: the longest name plus a space, at least 14
+NW=$(awk '$1!~/^#/ && length($1)>=w { w=length($1)+1 } END { print (w>14 ? w : 14) }' "$CONF" 2>/dev/null); NW=${NW:-14}
+nssh(){ if [ "${SELF:-0}" = 1 ]; then bash -c "$*"; else $SSH "$USER@$HOST" "$@"; fi; }   # this machine: no ssh
+# up = answers ping or has the ssh port open (some machines drop ping)
+is_up(){ [ "${SELF:-0}" = 1 ] && return 0; ping -c1 -W1 "$HOST" >/dev/null 2>&1 || timeout 2 bash -c ">/dev/tcp/$HOST/$SSH_PORT" 2>/dev/null; }
+# names_or_all <args...> -> NAMES array: the names given, or every node in nodes.conf
+names_or_all(){ NAMES=("$@"); [ ${#NAMES[@]} -gt 0 ] || mapfile -t NAMES < <(all_nodes); }
+names_or_every(){ NAMES=("$@"); [ ${#NAMES[@]} -gt 0 ] || mapfile -t NAMES < <(all_nodes_every); }   # status: out-of-service ones too
+
+magic(){ # magic <mac> <host>: WoL packet to the broadcast address of the network that reaches <host> (python3 only)
+  python3 - "$1" "$2" <<'PY'
+import json, socket, subprocess, sys
+mac = bytes.fromhex(sys.argv[1].replace(":", "").replace("-", ""))
+pkt = b"\xff" * 6 + mac * 16
+targets = []
+try:   # which local address reaches the node (no packet is sent), then that interface's broadcast address
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.connect((sys.argv[2], 9))
+    src = probe.getsockname()[0]
+    probe.close()
+    for itf in json.loads(subprocess.run(["ip", "-j", "-4", "addr"], capture_output=True, text=True).stdout):
+        for a in itf.get("addr_info", []):
+            if a.get("local") == src and a.get("broadcast"):
+                targets.append(a["broadcast"])
+except Exception:
+    pass
+if not targets:
+    targets = ["255.255.255.255"]   # fallback: whichever interface the system picks
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+for t in targets:
+    s.sendto(pkt, (t, 9))
+print(", ".join(targets))
+PY
+}
+
+cmd_wake(){
+  local n rc=0 sent=() items=() via res
+  declare -A result via_of
+  for n in "$@"; do
+    node_get "$n"
+    if [ $DOWN = 1 ]; then result[$n]=out-of-service; rc=1; [ $JSON -eq 1 ] || echo "$n: out of service (marked down in nodes.conf)" >&2; continue; fi
+    if nssh true 2>/dev/null; then result[$n]=already-up; [ $JSON -eq 1 ] || echo "$n: already up"; continue; fi
+    via=$(magic "$MAC" "$HOST"); via_of[$n]=$via
+    [ $JSON -eq 1 ] || echo "$n: sending magic packet ($MAC) via $via"; sent+=("$n")
+  done
+  local deadline=$((SECONDS+WAKE_TIMEOUT)) lastsent=$SECONDS
+  for n in "${sent[@]:-}"; do
+    [ -n "$n" ] || continue
+    node_get "$n"
+    until nssh true 2>/dev/null; do
+      if [ $SECONDS -ge $deadline ]; then
+        result[$n]=timeout; rc=4; [ $JSON -eq 1 ] || echo "$n: TIMEOUT waiting for ssh" >&2; continue 2
+      fi
+      # one packet can be lost (seen on a real machine): send again every 20 s while waiting, to all that are still down
+      if [ $((SECONDS-lastsent)) -ge 20 ]; then
+        lastsent=$SECONDS; magic "$MAC" "$HOST" >/dev/null 2>&1
+        for g in "${sent[@]}"; do [ "$g" = "$n" ] && continue; node_get "$g"; nssh true 2>/dev/null || magic "$MAC" "$HOST" >/dev/null 2>&1; done
+        node_get "$n"
+        [ $JSON -eq 1 ] || echo "$n: no answer yet, magic packet sent again" >&2
+      fi
+      sleep 5
+    done
+    result[$n]=up; [ $JSON -eq 1 ] || echo "$n: up"
+    nssh 'mkdir -p ~/.muster && date +%s > ~/.muster/wol-verified' 2>/dev/null   # it came up from off after a magic packet: wake works
+    # and a line in its wake log (when, who sent it, what for): `muster wakes`, `muster doctor` say why a machine is on
+    nssh "printf '%s\t%s\t%s\n' \"\$(date +%s)\" '$OWNER' '$(clean_text "${MUSTER_WAKE_WHY:-muster wake}" 80)' >> ~/.muster/wakes.log && tail -n 50 ~/.muster/wakes.log > ~/.muster/wakes.log.t && mv ~/.muster/wakes.log.t ~/.muster/wakes.log" 2>/dev/null
+  done
+  if [ $JSON -eq 1 ]; then
+    for n in "$@"; do items+=("{\"name\":$(js "$n"),\"result\":$(js "${result[$n]:-unknown}"),\"via\":$(js "${via_of[$n]:-}")}"); done
+    local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]}"
+  fi
+  return $rc
+}
+
+# claim_info: prints "owner job age_s ttl_s" if a live claim exists, nothing if free. A claim that cannot be read is
+# shown as live (never taken over by guesswork).
+claim_info(){
+  nssh 'f=/tmp/muster.claim/info; [ -r $f ] || exit 0; read o j s t < $f
+        case "$s$t" in *[!0-9]*|"") echo "$o ? 0 1"; exit 0;; esac
+        a=$(( $(date +%s) - s )); [ $a -lt "$t" ] && echo "$o $j $a $t"' 2>/dev/null
+}
+
+# node_state <name>: sets ST (off|up-no-ssh|claimed|busy|idle), LOAD, C_OWNER C_JOB C_AGE C_TTL (claimed only)
+node_state(){
+  node_get "$1"; ST=""; LOAD=""; C_OWNER=""; C_JOB=""; C_AGE=""; C_TTL=""
+  if [ $DOWN = 1 ]; then ST=out-of-service; return; fi
+  if ! is_up; then ST=off; return; fi
+  if ! nssh true 2>/dev/null; then ST=up-no-ssh; return; fi
+  local c; c=$(claim_info)
+  if [ -n "$c" ]; then read -r C_OWNER C_JOB C_AGE C_TTL <<<"$c"; ST=claimed; return; fi
+  LOAD=$(nssh "if command -v muster_load >/dev/null 2>&1; then muster_load; else cut -d' ' -f1 /proc/loadavg; fi")   # muster_load: a Windows PC
+  if awk -v l="$LOAD" -v b="$BUSY_LOAD" 'BEGIN{exit !(l>b)}'; then ST=busy; else ST=idle; fi
+}
+holder_json(){ [ -n "$C_OWNER" ] && printf '{"owner":%s,"job":%s,"age_s":%s,"ttl_s":%s}' "$(js "$C_OWNER")" "$(js "$C_JOB")" "${C_AGE:-0}" "${C_TTL:-0}" || printf 'null'; }
+
+cmd_status(){
+  local n items=(); names_or_every "$@"
+  for n in "${NAMES[@]}"; do
+    node_state "$n"
+    if [ $JSON -eq 1 ]; then
+      local ld=null; [[ $LOAD =~ ^[0-9]+(\.[0-9]+)?$ ]] && ld=$LOAD
+      items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"state\":$(js "$ST"),\"load\":$ld,\"claim\":$(holder_json),\"self\":$([ $SELF = 1 ] && echo true || echo false),\"prio\":$PRIO,\"wol\":$(js "$WOL"),\"poweroff_min\":$POWEROFF}")
+    else
+      if [ $SELF = 1 ]; then
+        if [ -n "$CALLER" ]; then printf '%-*s (the gateway: it runs Muster for %s, which is only a caller)\n' "$NW" "$n" "$CALLER"
+        else printf '%-*s (this machine)\n' "$NW" "$n"; fi
+      fi
+      case $ST in
+        off|up-no-ssh|out-of-service) printf '%-*s %s\n' "$NW" "$n" "$ST";;
+        claimed) printf '%-*s claimed  by=%s job=%s age=%ss\n' "$NW" "$n" "$C_OWNER" "$C_JOB" "$C_AGE";;
+        busy) printf '%-*s busy     load=%s (unclaimed)\n' "$NW" "$n" "$LOAD";;
+        *) printf '%-*s idle     load=%s\n' "$NW" "$n" "$LOAD";;
+      esac
+    fi
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"nodes":[%s]}\n' "${items[*]:-}"; fi
+}
+
+# claim_node <job> <ttl>: 0 claimed, 1 taken by someone else, 127 flock missing on the node, 255 ssh failed
+claim_node(){
+  nssh "flock /tmp/muster.lock sh -c '
+    d=/tmp/muster.claim; f=\$d/info
+    if [ -r \$f ]; then
+      read o j s t < \$f
+      case \"\$s\$t\" in *[!0-9]*|\"\") exit 1;; esac
+      [ \$(( \$(date +%s) - s )) -ge \$t ] || exit 1
+      rm -rf \$d
+    elif [ -e \$d ]; then
+      [ -n \"\$(find \$d -maxdepth 0 -mmin +1)\" ] || exit 1
+      rm -rf \$d
+    fi
+    mkdir \$d && echo \"$OWNER $1 \$(date +%s) $2\" > \$f
+  '" 2>/dev/null
+}
+
+# warn_flagged <node>: a machine named on purpose still works, but a fault flag on it is said out loud (stderr, from the remembered profile)
+warn_flagged(){ local f="$PROFDIR/$1.kv" l; [ -f "$f" ] || return 0
+  while IFS= read -r l; do [[ $l == flag.* ]] || continue; echo "muster: NOTE $1 carries a fault flag (${l#flag.}); 'muster flags $1' lists them, 'muster unflag' clears one" >&2; done < "$f"; }
+cmd_claim(){
+  local nodes=() job="manual" ttl=86400 g n rc
+  while [ $# -gt 0 ]; do case $1 in -j) job=$(safe "${2:-}"); shift 2;; -t) ttl=${2:-}; shift 2;; *) nodes+=("$1"); shift;; esac; done
+  [[ $ttl =~ ^[0-9]+$ ]] || die "ttl must be whole seconds: $ttl"
+  [ ${#nodes[@]} -gt 0 ] || die "claim: no nodes given"
+  for n in "${nodes[@]}"; do node_get "$n"; done   # an unknown name stops here, before anything is claimed
+  local got=()
+  for n in "${nodes[@]}"; do
+    node_get "$n"; warn_flagged "$n"
+    if [ $DOWN = 1 ]; then rc=250; else claim_node "$job" "$ttl"; rc=$?; fi
+    if [ $rc -eq 0 ]; then got+=("$n"); [ $JSON -eq 1 ] || echo "$n: claimed"
+    else
+      local why=claimed code=1 hold=""
+      case $rc in 127) why=flock-missing;; 250) why=out-of-service;; 255) why=unreachable; code=4;; esac
+      C_OWNER=""; if [ "$why" = claimed ]; then hold=$(claim_info); read -r C_OWNER C_JOB C_AGE C_TTL <<<"$hold"; fi
+      if [ $JSON -eq 0 ]; then
+        case $why in
+          flock-missing) echo "$n: NOT available (flock is missing on the node)" >&2;;
+          out-of-service) echo "$n: NOT available (out of service, marked down in nodes.conf)" >&2;;
+          unreachable) echo "$n: NOT available (cannot reach the node over ssh)" >&2;;
+          *) echo "$n: NOT available ($hold)" >&2;;
+        esac
+      fi
+      for g in "${got[@]:-}"; do [ -n "$g" ] || continue; node_get "$g"; force=0; release_one; [ $JSON -eq 1 ] || echo "$g: rolled back" >&2; done
+      if [ $JSON -eq 1 ]; then
+        printf '{"ok":false,"claimed":[],"failed":%s,"reason":%s,"holder":%s}\n' "$(js "$n")" "$(js "$why")" "$(holder_json)"
+      fi
+      return $code   # all-or-nothing: multi-server job needs every node
+    fi
+  done
+  if [ $JSON -eq 1 ]; then
+    local IFS=,; local q=(); for n in "${got[@]}"; do q+=("$(js "$n")"); done
+    printf '{"ok":true,"claimed":[%s],"job":%s,"ttl_s":%s,"owner":%s}\n' "${q[*]}" "$(js "$job")" "$ttl" "$(js "$OWNER")"
+  fi
+}
+
+# acquire: pick, wake and claim -n other machines, highest prio first (idle before sleeping at equal prio), skipping
+# machines that are claimed or busy. This machine, if it is a node, is claimed too (see --count-self / --force-self / --no-self).
+cmd_acquire(){
+  local want=1 min="" job=manual ttl=86400 count_self=0 force_self=0 no_self=0 only="" f_thr="" f_ram="" f_gpu=0 f_gb=2 f_for="" incl=0 f_os=linux
+  while [ $# -gt 0 ]; do case $1 in
+    -n) want=${2:-}; shift 2;; --min) min=${2:-}; shift 2;; -j) job=$(safe "${2:-}"); shift 2;; -t) ttl=${2:-}; shift 2;;
+    --only) only=${2:-}; [ -n "$only" ] || only=,; shift 2;; --min-threads) f_thr=${2:-}; shift 2;; --min-ram-gb) f_ram=${2:-}; shift 2;; --need-gpu) f_gpu=1; shift;; --min-gpu-gb) f_gb=${2:-}; f_gpu=1; shift 2;; --for) f_for=${2:-}; shift 2;; --include-flagged) incl=1; shift;; --os) f_os=${2:-}; shift 2;; --count-self) count_self=1; shift;; --force-self) force_self=1; shift;; --no-self) no_self=1; shift;;
+    *) die "acquire: unknown argument: $1";; esac; done
+  [[ $want =~ ^[0-9]+$ ]] || die "acquire: -n must be a whole number: $want"
+  [ -n "$min" ] || min=$want
+  case $f_os in linux|windows|any) ;; *) die "acquire: --os takes linux, windows or any: $f_os";; esac
+  [[ $f_gb =~ ^[0-9]+$ ]] || die "acquire: --min-gpu-gb must be a whole number: $f_gb"
+  [[ -z $f_for || $f_for =~ ^[A-Za-z0-9_,-]+$ ]] || die "acquire: --for takes a job kind such as image or text (several with commas)"
+  [[ $min =~ ^[0-9]+$ ]] || die "acquire: --min must be a whole number: $min"
+  [ "$min" -le "$want" ] || die "acquire: --min cannot be larger than -n"
+  [[ $ttl =~ ^[0-9]+$ ]] || die "ttl must be whole seconds: $ttl"
+  local all=() n selfname="" need=$want got=() workers=() woken=() selfclaimed=0 hold
+  # killed while waiting (a caller's Ctrl-C or kill): give back what was claimed so far, then stop
+  trap 'trap - TERM INT; force=0; for g in "${got[@]:-}" "${workers[@]:-}"; do [ -n "$g" ] || continue; node_get "$g"; release_one; done; exit 143' TERM INT
+  mapfile -t all < <(all_nodes)
+  for n in "${all[@]}"; do node_get "$n"; [ $SELF = 1 ] && selfname=$n; done
+  _acq_fail(){ # reason, then extra json fields
+    local g; force=0; for g in "${got[@]:-}" "${workers[@]:-}"; do [ -n "$g" ] || continue; node_get "$g"; release_one; done
+    if [ $JSON -eq 1 ]; then printf '{"ok":false,"claimed":[],"reason":%s,"wanted":%s,"got":%s,"holder":%s}\n' "$(js "$1")" "$want" "${#workers[@]}" "$(holder_json)"
+    else echo "$2" >&2; fi
+  }
+  if [ -n "$selfname" ] && [ $no_self -eq 0 ]; then
+    node_get "$selfname"
+    if claim_node "$job" "$ttl"; then got+=("$selfname"); selfclaimed=1; [ $count_self -eq 1 ] && need=$((need>0?need-1:0))
+    elif [ $force_self -eq 0 ]; then
+      hold=$(claim_info); C_OWNER=""; read -r C_OWNER C_JOB C_AGE C_TTL <<<"$hold"
+      _acq_fail self-claimed "this machine ($selfname) is already claimed (${hold:-cannot claim it}); use --force-self to carry on without claiming it"; return 1
+    fi
+  fi
+  local min_workers=$min; [ $count_self -eq 1 ] && [ $selfclaimed -eq 1 ] && min_workers=$((min>0?min-1:0))
+  # rank the other machines: only idle ones, and sleeping ones that can be woken; prio high to low, idle before sleeping
+  local lines="" idx=0 rank
+  for n in "${all[@]}"; do
+    idx=$((idx+1)); [ "$n" = "$selfname" ] && continue
+    [ -n "$only" ] && [[ ",$only," != *",$n,"* ]] && continue   # --only: other machines are chosen from this list
+    node_get "$n"; [ "$f_os" = any ] || [ "$NODEOS" = "$f_os" ] || continue   # a Windows PC only for a program that asks
+    node_state "$n"; CST[$n]=$ST
+    case $ST in idle) rank=0;; off) [ "$WOL" = no ] && continue; rank=1;; *) continue;; esac
+    FLAGLINES=(); local haveprof=0
+    if [ -n "$f_thr$f_ram" ] || [ $f_gpu -eq 1 ]; then   # filter on specs (live, or the remembered profile of a sleeping machine)
+      node_profile "$n" || continue                       # nothing known about it: cannot say it fits
+      haveprof=1; flags_of_prof
+      [ -n "$f_thr" ] && { [[ ${PROF[threads]:-} =~ ^[0-9]+$ ]] && [ "${PROF[threads]}" -ge "$f_thr" ] || continue; }
+      [ -n "$f_ram" ] && { [[ ${PROF[ram_mb]:-} =~ ^[0-9]+$ ]] && awk -v m="${PROF[ram_mb]}" -v g="$f_ram" 'BEGIN{exit !(m/1024>=g)}' || continue; }
+      # --need-gpu: a card with at least --min-gpu-gb (default 2) of its own memory that no flag keeps from the job (--for).
+      # Built-in graphics and a server's video chip have none, so they do not count.
+      [ $f_gpu -eq 1 ] && { [ "$(gpu_count $((f_gb*1024)) "$f_for" $incl)" -gt 0 ] || continue; }
+    fi
+    if [ $incl -eq 0 ]; then   # a flag on the whole machine (no GPU number) keeps it from the job; read live for a machine that is on
+      [ $haveprof -eq 1 ] || { node_profile "$n" >/dev/null 2>&1 && flags_of_prof; }
+      node_flagged "$f_for" && continue
+    fi
+    lines+="$PRIO $rank $idx $n"$'\n'
+  done
+  local ranked=() r; mapfile -t ranked < <(printf '%s' "$lines" | sort -k1,1nr -k2,2n -k3,3n | awk '{print $4}')
+  local i=0 batch k tow b
+  while [ ${#workers[@]} -lt $need ] && [ $i -lt ${#ranked[@]} ]; do
+    batch=(); k=$((need-${#workers[@]}))
+    while [ ${#batch[@]} -lt $k ] && [ $i -lt ${#ranked[@]} ]; do batch+=("${ranked[$i]}"); i=$((i+1)); done
+    tow=(); for b in "${batch[@]}"; do [ "${CST[$b]}" = off ] && tow+=("$b"); done
+    if [ ${#tow[@]} -gt 0 ]; then ( JSON=0; MUSTER_WAKE_WHY="acquire for job $job" cmd_wake "${tow[@]}" ) >&2; fi   # progress goes to stderr
+    for b in "${batch[@]}"; do
+      node_get "$b"
+      [ "${CST[$b]}" = off ] && ! nssh true 2>/dev/null && continue       # did not wake: try the next one
+      if claim_node "$job" "$ttl"; then workers+=("$b"); [ "${CST[$b]}" = off ] && woken+=("$b"); [ $JSON -eq 1 ] || echo "$b: claimed$([ "${CST[$b]}" = off ] && echo ' (was off, woken)')"; fi
+    done
+  done
+  if [ ${#workers[@]} -lt $min_workers ]; then
+    C_OWNER=""; _acq_fail not-enough "only ${#workers[@]} of $want other machines could be claimed (needed at least $min_workers)"; return 1
+  fi
+  if [ $JSON -eq 1 ]; then
+    local IFS=,; local q=() w; for w in "${got[@]}" "${workers[@]}"; do q+=("$(js "$w")"); done; local ws=() wk=(); for w in "${workers[@]}"; do ws+=("$(js "$w")"); done; for w in "${woken[@]}"; do wk+=("$(js "$w")"); done
+    printf '{"ok":true,"claimed":[%s],"workers":[%s],"woken":[%s],"self":%s,"job":%s,"ttl_s":%s,"owner":%s}\n' "${q[*]:-}" "${ws[*]:-}" "${wk[*]:-}" "$([ $selfclaimed = 1 ] && js "$selfname" || echo null)" "$(js "$job")" "$ttl" "$(js "$OWNER")"
+  else [ $selfclaimed -eq 1 ] && echo "$selfname: claimed (this machine)"; fi
+}
+declare -A CST
+
+# ---- profile: what each machine is (CPU, RAM, GPU, disk ...), so a program can pick machines by specs.
+# Taken live from machines that are on, and remembered (in $MUSTER_STATE_DIR/profiles, default ~/.muster/profiles) so a
+# machine that is off still has its last known specs ("cached":true). acquire can filter on them.
+PROFILE_SCRIPT='
+echo "cpu=$(lscpu 2>/dev/null | sed -n "s/^Model name: *//p" | head -1)"
+echo "threads=$(nproc 2>/dev/null)"
+echo "ram_mb=$(awk "/MemTotal/{printf \"%d\",\$2/1024}" /proc/meminfo)"
+echo "ram_free_mb=$(awk "/MemFree/{f=\$2} /MemAvailable/{a=\$2} END{printf \"%d\",(a?a:f)/1024}" /proc/meminfo)"
+echo "disk_free_gb=$(df -Pk "$HOME" 2>/dev/null | awk "NR==2{printf \"%d\",\$4/1048576}")"
+echo "os=$(if command -v muster_os >/dev/null 2>&1; then muster_os; else . /etc/os-release 2>/dev/null; echo "$PRETTY_NAME"; fi)"
+echo "kernel=$(uname -r)"
+echo "python=$(python3 -c "import sys;print(\"%d.%d\"%sys.version_info[:2])" 2>/dev/null)"
+i=$(ip route show default 2>/dev/null | awk "{print \$5; exit}"); echo "net_mbps=$(cat /sys/class/net/$i/speed 2>/dev/null)"
+echo "tools=$(for t in rsync flock python3 ethtool; do command -v $t >/dev/null 2>&1 && printf "%s," $t; done)"
+'
+# GPUs: name|memory in MB|driver|compute capability (NVIDIA only), ";" between cards; "cuda=" the driver's CUDA version.
+# Memory of AMD cards comes from sysfs; a card with no dedicated memory (built-in graphics, a server's video chip) has none.
+read -r -d '' GPU_SCRIPT <<'EOS'
+out=""; nv=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+  g=$(nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap --format=csv,noheader,nounits 2>/dev/null) || g=""
+  [ -n "$g" ] || g=$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits 2>/dev/null) || g=""
+  while IFS=, read -r nm mem drv cc; do   # nvidia-smi can be installed with no NVIDIA card or driver: its error text is not a GPU
+    [ -n "$nm" ] && [[ $(echo $mem) =~ ^[0-9]+$ ]] || continue
+    out="$out${out:+;}$(echo $nm)|$(echo $mem)|nvidia $(echo $drv)|$(echo $cc)"; nv=1
+  done <<<"$g"
+  c=$(nvidia-smi 2>/dev/null | sed -n "s/.*CUDA Version: *\([0-9.]*\).*/\1/p" | head -1); [ -n "$c" ] && echo "cuda=$c"
+fi
+while read -r slot rest; do
+  case "$rest" in *"[10de:"*) [ $nv = 1 ] && continue;; esac
+  nm=$(echo "${rest#*]: }" | sed "s/ \[[0-9a-f]\{4\}:[0-9a-f]\{4\}\]//")
+  mem=""; f=/sys/bus/pci/devices/$slot/mem_info_vram_total; [ -r "$f" ] && mem=$(( $(cat "$f") / 1048576 ))
+  drv=""; l=$(readlink /sys/bus/pci/devices/$slot/driver 2>/dev/null) && drv=${l##*/}
+  out="$out${out:+;}$nm|$mem|$drv|"
+done < <(lspci -D -nn 2>/dev/null | grep -Ei "vga|3d controller")
+echo "gpus=$out"
+# faults other tools have reported (muster flag): flag.<id>=epoch|gpu|jobs|reporter|reason
+[ -r "$HOME/.muster/flags.tsv" ] && while IFS=$'\t' read -r id ep gpu jobs by reason; do [ -n "$id" ] && echo "flag.$id=$ep|$gpu|$jobs|$by|$reason"; done < "$HOME/.muster/flags.tsv"
+true   # the profile is thrown away if this script exits non-zero
+EOS
+PROFILE_SCRIPT+=$'\n'"$GPU_SCRIPT"
+
+PROFDIR="${MUSTER_STATE_DIR:-$HOME/.muster}/profiles"
+declare -A PROF
+# node_profile <name>: fills PROF; PROF_LIVE=1 if just measured, 0 if from the remembered copy. Returns 1 if nothing is known.
+node_profile(){
+  node_get "$1"; PROF=(); PROF_LIVE=0
+  local f="$PROFDIR/$1.kv" out line k
+  if [ $DOWN = 0 ] && is_up && nssh true 2>/dev/null; then
+    out=$(nssh bash <<<"$PROFILE_SCRIPT" 2>/dev/null) || out=""
+    if [ -n "$out" ]; then
+      while IFS= read -r line; do k=${line%%=*}; [ "$k" != "$line" ] && PROF[$k]=${line#*=}; done <<<"$out"
+      PROF[seen]=$(date +%s); PROF_LIVE=1
+      mkdir -p "$PROFDIR"; for k in "${!PROF[@]}"; do printf '%s=%s\n' "$k" "${PROF[$k]}"; done > "$f.tmp" && mv "$f.tmp" "$f"
+    fi
+  fi
+  if [ $PROF_LIVE -eq 0 ] && [ -f "$f" ]; then
+    while IFS= read -r line; do k=${line%%=*}; [ "$k" != "$line" ] && PROF[$k]=${line#*=}; done < "$f"
+  fi
+  [ ${#PROF[@]} -gt 0 ]
+}
+num(){ [[ ${1:-} =~ ^[0-9]+$ ]] && printf '%s' "$1" || printf 'null'; }
+# gpu_fields <entry>: sets G_NAME G_MEM (MB or empty) G_DRV G_CC from "name|mem|driver|cc"
+gpu_fields(){ local rest=$1; G_NAME=${rest%%|*}; rest=${rest#*|}; G_MEM=${rest%%|*}; rest=${rest#*|}; G_DRV=${rest%%|*}; G_CC=${rest#*|}
+  [ "$G_CC" = "$rest" ] && G_CC=""; G_MEM=$(printf '%s' "$G_MEM" | tr -dc 0-9); G_CC=${G_CC%%|*}; }
+# flags in PROF as lines "id|epoch|gpu|jobs|reporter|reason" (one per line) -> FLAGLINES
+flags_of_prof(){ FLAGLINES=(); local k; for k in "${!PROF[@]}"; do [[ $k == flag.* ]] && FLAGLINES+=("${k#flag.}|${PROF[$k]}"); done; }
+# flag_hits <index> <job>: 0 if some flag in FLAGLINES keeps GPU number <index> from <job> ("" = the caller named no job:
+# only flags for every job count). A flag with no GPU number ("-") covers the whole machine, so every GPU of it.
+flag_hits(){ local l id ep gpu jobs by reason; for l in "${FLAGLINES[@]:-}"; do [ -n "$l" ] || continue
+  IFS='|' read -r id ep gpu jobs by reason <<<"$l"
+  [ "$gpu" = "-" ] || [ "$gpu" = "$1" ] || continue
+  [ "$jobs" = "*" ] || { [ -n "$2" ] && [[ ",$jobs," == *",$2,"* ]]; } || continue
+  return 0; done; return 1; }
+# node_flagged <job>: 0 if a flag with no GPU number keeps the whole machine from <job>
+node_flagged(){ local l id ep gpu jobs by reason; for l in "${FLAGLINES[@]:-}"; do [ -n "$l" ] || continue
+  IFS='|' read -r id ep gpu jobs by reason <<<"$l"; [ "$gpu" = "-" ] || continue
+  [ "$jobs" = "*" ] || { [ -n "$1" ] && [[ ",$jobs," == *",$1,"* ]]; } || continue
+  return 0; done; return 1; }
+# gpu_count <min MB> <job> <include flagged 0|1>: how many GPUs in PROF have at least that much dedicated memory and are not flagged
+gpu_count(){ local g n=0 i=0 IFS=';'; for g in ${PROF[gpus]:-}; do gpu_fields "$g"
+  if [[ $G_MEM =~ ^[0-9]+$ ]] && [ "$G_MEM" -ge "$1" ] && { [ "$3" = 1 ] || ! flag_hits "$i" "$2"; }; then n=$((n+1)); fi; i=$((i+1)); done; echo $n; }
+profile_json(){ # uses PROF, PROF_LIVE, NAME, HOST
+  local g i=0 gl="" tl="" fl="" t k l id ep gpu jobs by reason jl fj
+  flags_of_prof
+  local IFS=';'; for g in ${PROF[gpus]:-}; do gpu_fields "$g"
+    gl+="${gl:+,}{\"name\":$(js "$G_NAME"),\"mem_mb\":$(num "$G_MEM"),\"driver\":$(js "$G_DRV"),\"compute_cap\":$(js "$G_CC"),\"flagged\":$(flag_hits "$i" "" && echo true || echo false)}"; i=$((i+1)); done
+  IFS=','; for t in ${PROF[tools]:-}; do tl+="${tl:+,}$(js "$t")"; done; unset IFS
+  for l in "${FLAGLINES[@]:-}"; do [ -n "$l" ] || continue; IFS='|' read -r id ep gpu jobs by reason <<<"$l"
+    jl=""; if [ "$jobs" != "*" ]; then local IFS=,; for fj in $jobs; do jl+="${jl:+,}$(js "$fj")"; done; unset IFS; fi
+    fl+="${fl:+,}{\"id\":$(js "$id"),\"since\":$(num "$ep"),\"gpu\":$([ "$gpu" = "-" ] && echo null || num "$gpu"),\"for\":[$jl],\"by\":$(js "$by"),\"reason\":$(js "$reason")}"; done
+  local rg=null; [[ ${PROF[ram_mb]:-} =~ ^[0-9]+$ ]] && rg=$(awk -v m="${PROF[ram_mb]}" 'BEGIN{printf "%.1f", m/1024}')
+  printf '{"name":%s,"host":%s,"online":%s,"cached":%s,"seen":%s,"cpu":%s,"threads":%s,"ram_gb":%s,"ram_mb":%s,"ram_free_mb":%s,"disk_free_gb":%s,"os":%s,"kernel":%s,"python":%s,"gpus":[%s],"cuda":%s,"flags":[%s],"net_mbps":%s,"tools":[%s],"prio":%s,"wol":%s,"poweroff_min":%s}' \
+    "$(js "$NAME")" "$(js "$HOST")" "$([ $PROF_LIVE = 1 ] && echo true || echo false)" "$([ $PROF_LIVE = 1 ] && echo false || echo true)" "$(num "${PROF[seen]:-}")" \
+    "$(js "${PROF[cpu]:-}")" "$(num "${PROF[threads]:-}")" "$rg" "$(num "${PROF[ram_mb]:-}")" "$(num "${PROF[ram_free_mb]:-}")" "$(num "${PROF[disk_free_gb]:-}")" \
+    "$(js "${PROF[os]:-}")" "$(js "${PROF[kernel]:-}")" "$(js "${PROF[python]:-}")" "$gl" "$([ -n "${PROF[cuda]:-}" ] && js "${PROF[cuda]}" || echo null)" "$fl" "$(num "${PROF[net_mbps]:-}")" "$tl" "$PRIO" "$(js "$WOL")" "$POWEROFF"
+}
+cmd_profile(){
+  local n items=(); names_or_all "$@"
+  for n in "${NAMES[@]}"; do
+    if node_profile "$n"; then
+      if [ $JSON -eq 1 ]; then items+=("$(profile_json)")
+      else
+        local rg; rg=$(awk -v m="${PROF[ram_mb]:-0}" 'BEGIN{printf "%.0f", m/1024}')
+        local gt="" g i=0 fc; flags_of_prof; local IFS=';'; for g in ${PROF[gpus]:-}; do gpu_fields "$g"; gt+="${gt:+; }$G_NAME${G_MEM:+ ($(awk -v m="$G_MEM" 'BEGIN{printf "%.0f", m/1024}') GB)}$(flag_hits "$i" "" && echo ' [FLAGGED]')"; i=$((i+1)); done; unset IFS
+        fc=${#FLAGLINES[@]}
+        printf '%-*s %-6s %2s thr %4s GB  %-34s gpu: %s%s\n' "$NW" "$n" "$([ $PROF_LIVE = 1 ] && echo live || echo cached)" "${PROF[threads]:-?}" "$rg" "${PROF[cpu]:-?}" "${gt:-none}" "$([ "$fc" -gt 0 ] && echo "  ($fc fault flag(s): muster flags $n)")"
+      fi
+    else
+      [ $JSON -eq 1 ] && items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"online\":false,\"cached\":false,\"seen\":null}") || printf '%-*s unknown (off, never profiled)\n' "$NW" "$n"
+    fi
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"nodes":[%s]}\n' "${items[*]:-}"; fi
+}
+
+# poweroff <node...>: power other machines off (for example the ones a job woke, when the job is done). Strict:
+# only machines opted in with poweroff=<minutes> in nodes.conf (and not wol=no); only if their wake has been verified
+# (otherwise they could not be brought back); never this machine; never one claimed by someone else (it takes a short
+# claim while it works); needs the sudo rule for `systemctl poweroff` on the node (install/install-reap.sh --sudo-only).
+cmd_poweroff(){
+  local n rc=0 items=() res i cmd
+  for n in "$@"; do
+    node_get "$n"; res=""
+    if [ $DOWN = 1 ]; then res=out-of-service
+    elif [ "$SELF" = 1 ]; then res=refused-self
+    elif [ "$POWEROFF" -le 0 ] || [ "$WOL" = no ]; then res=refused-not-opted-in
+    elif ! is_up; then res=already-off
+    elif ! nssh true 2>/dev/null; then res=unreachable
+    elif nssh 'grep -qi microsoft /proc/sys/kernel/osrelease' 2>/dev/null; then res=refused-wsl   # would stop WSL only, not Windows
+    elif ! nssh 'test -f ~/.muster/wol-verified' 2>/dev/null; then res=refused-wake-not-verified
+    elif [ -z "${MUSTER_POWEROFF_CMD:-}" ] && ! nssh 'sudo -n -l systemctl poweroff' >/dev/null 2>&1; then res=no-sudo-rule
+    elif ! claim_node poweroff 300; then res=refused-claimed
+    else
+      cmd="${MUSTER_POWEROFF_CMD:-sudo -n systemctl poweroff}"; cmd=${cmd//@HOST@/$HOST}
+      nssh "$cmd" >/dev/null 2>&1 || true      # the connection may drop as the machine goes down
+      res=failed; for i in $(seq 1 ${MUSTER_POWEROFF_WAIT:-45}); do is_up || { res=off; break; }; sleep 2; done
+      [ "$res" = failed ] && release_one
+    fi
+    case $res in off|already-off) ;; unreachable) rc=4;; *) [ $rc -eq 4 ] || rc=1;; esac
+    [ $JSON -eq 1 ] || echo "$n: $res${note:+ ($note)}"
+    items+=("{\"name\":$(js "$n"),\"result\":$(js "$res")}")
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}"; fi
+  return $rc
+}
+
+# keys: make every machine able to ssh into every other without a password. Each machine keeps its OWN key (no private
+# key is ever copied); this adds every machine's public key to every other machine's authorized_keys. Run it from a
+# machine that can already reach the others (set that first hop up once with ssh-copy-id). Preview by default.
+cmd_keys(){
+  local apply=0 n a b reach=() pub=() b64=() i j missing=0 bad=0 line; [ "${1:-}" = "--apply" ] && apply=1
+  local all=(); mapfile -t all < <(all_nodes)
+  declare -A KEY HST USR
+  for n in "${all[@]}"; do
+    node_get "$n"; HST[$n]=$HOST; USR[$n]=$USER
+    if ! is_up || ! nssh true 2>/dev/null; then echo "$n: not reachable from here, skipped (first run: ssh-copy-id $USER@$HOST)" >&2; continue; fi
+    line=$(nssh 'f=~/.ssh/id_ed25519.pub; [ -f $f ] && cat $f' 2>/dev/null | head -1)
+    if [ -z "$line" ] && [ $apply -eq 1 ]; then
+      line=$(nssh 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -q -t ed25519 -N "" -C muster -f ~/.ssh/id_ed25519 && cat ~/.ssh/id_ed25519.pub' 2>/dev/null | head -1)
+      [ -n "$line" ] && echo "$n: created a key"
+    fi
+    if [[ $line =~ ^ssh-ed25519\ ([A-Za-z0-9+/=]+) ]]; then KEY[$n]=${BASH_REMATCH[1]}; reach+=("$n")
+    else echo "$n: no usable ed25519 key${line:+ (unexpected format)}$([ $apply -eq 0 ] && echo ' (--apply creates one)')" >&2; fi
+  done
+  # authorize: every machine's key on every other reachable machine
+  for a in "${reach[@]}"; do for b in "${reach[@]}"; do
+    [ "$a" = "$b" ] && continue
+    node_get "$b"
+    nssh "grep -qsF '${KEY[$a]}' ~/.ssh/authorized_keys" 2>/dev/null && continue
+    if [ $apply -eq 1 ]; then
+      nssh "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo 'ssh-ed25519 ${KEY[$a]} muster:$a' >> ~/.ssh/authorized_keys" 2>/dev/null \
+        && echo "$b: now accepts the key of $a" || { echo "$b: could not add the key of $a" >&2; bad=1; }
+    else echo "$b: would accept the key of $a"; missing=$((missing+1)); fi
+  done; done
+  # verify: from each machine, ssh to each other machine
+  echo; printf '%-*s' "$NW" "from \\ to"; for b in "${reach[@]}"; do printf '%-*s' "$NW" "$b"; done; echo
+  for a in "${reach[@]}"; do
+    node_get "$a"; printf '%-*s' "$NW" "$a"
+    for b in "${reach[@]}"; do
+      if [ "$a" = "$b" ]; then printf '%-*s' "$NW" "-"; continue; fi
+      if nssh "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new ${USR[$b]}@${HST[$b]} true" >/dev/null 2>&1; then printf '%-*s' "$NW" ok; else printf '%-*s' "$NW" FAIL; bad=1; fi
+    done; echo
+  done
+  [ ${#reach[@]} -lt ${#all[@]} ] && bad=1
+  [ $apply -eq 0 ] && [ $missing -gt 0 ] && echo && echo "$missing key(s) missing: run 'muster keys --apply' to add them."
+  [ $bad -eq 0 ] && [ $missing -eq 0 ]
+}
+
+# wol-ok <node...>: record that Wake-on-LAN is known to work for the node (cmd_wake does this by itself after a real wake)
+cmd_wolok(){ local n; for n in "$@"; do node_get "$n"; nssh 'mkdir -p ~/.muster && date +%s > ~/.muster/wol-verified' && echo "$n: marked as wake-verified"; done; }
+
+# sync: keep nodes.conf identical on every machine that is on (newest copy wins; nothing is woken, nothing is deleted).
+# Remote location: $MUSTER_REMOTE_DIR (default ~/muster, i.e. where muster is installed on the other machines).
+# --code also copies the muster script and muster_client.py to machines that are on.
+# ---------- versions and updating
+# A copy of the code is as new as the last commit that touched it. Copies that are not git checkouts carry that in
+# muster.version ("<commit time> <hash>"), and muster.source remembers where the code and the cluster list came from.
+CODE=(muster muster_client.py install app ADDING_MUSTER.md)
+VERSION_SH='if [ -e "$d/.git" ]; then t=$(git -c safe.directory="$d" -C "$d" log -1 --format=%ct -- muster muster_client.py install app ADDING_MUSTER.md 2>/dev/null); [ -n "$(git -c safe.directory="$d" -C "$d" status --porcelain -- muster muster_client.py install app ADDING_MUSTER.md 2>/dev/null)" ] && t=$((t+1)); echo "${t:-0} checkout"; elif [ -r "$d/muster.version" ]; then cat "$d/muster.version"; else echo 0; fi'
+code_version(){ local v; v=$(d=$1 bash -c "$VERSION_SH"); echo "${v%% *}"; }
+quiet_git(){ GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=8" git "$@"; }
+cluster_source(){ local s; s=$(source_of cluster); [ -n "$s" ] || s=$(source_of roll); printf '%s' "$s"; }   # roll= is the old name
+source_of(){ [ -r "$DIR/muster.source" ] && sed -n "s/^$1=//p" "$DIR/muster.source" | head -1; }
+# git, signing in with gh's login if there is one: a clone made by `gh repo clone` over https cannot be pulled by plain git
+gh_git(){
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then quiet_git -c credential.helper= -c 'credential.helper=!gh auth git-credential' "$@"
+  else quiet_git "$@"; fi
+}
+# fetch <url> <folder> [branch]: clone, or fast-forward an existing clone. Never asks for a password.
+fetch(){
+  if [ -e "$2/.git" ]; then gh_git -C "$2" pull --ff-only -q >/dev/null 2>&1; return; fi
+  mkdir -p "$(dirname "$2")"
+  if [[ $1 =~ github\.com[:/]([^/]+/[^/]+)$ ]] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+    GIT_TERMINAL_PROMPT=0 gh repo clone "${BASH_REMATCH[1]%.git}" "$2" -- -q ${3:+--branch "$3"} >/dev/null 2>&1
+  else quiet_git clone -q ${3:+--branch "$3"} "$1" "$2" >/dev/null 2>&1; fi
+}
+# put_code <from> <to>: copy the program over a folder that is not a git checkout
+put_code(){
+  local v; v=$(code_version "$1")
+  cp "$1/muster" "$2/muster.new" && chmod +x "$2/muster.new" && mv "$2/muster.new" "$2/muster" || return 1
+  cp "$1/muster_client.py" "$2/" && cp -r "$1/install" "$2/" && { [ ! -d "$1/app" ] || cp -r "$1/app" "$1/ADDING_MUSTER.md" "$2/"; } && echo "$v" > "$2/muster.version"
+}
+cmd_update(){
+  local wake=1 want="" usage="usage: muster update [--no-wake] [--branch NAME]"
+  while [ $# -gt 0 ]; do case $1 in
+    --no-wake) wake=0;; --branch) want=${2:-}; [[ $want =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || die "$usage"; shift;; *) die "$usage";; esac; shift; done
+  [ -z "$want" ] || [ ! -e "$DIR/.git" ] || die "update: this is a git checkout: switch it with git, then run muster update"
+  local cache="${MUSTER_CACHE_DIR:-$HOME/.cache}" repo branch="" cluster="" src other clusters=()
+  # 1. the program
+  if [ -e "$DIR/.git" ]; then
+    if gh_git -C "$DIR" pull --ff-only -q >/dev/null 2>&1; then echo "code: up to date with GitHub"
+    else echo "code: could not fetch (not signed in, or local commits): using what is here" >&2; fi
+  else
+    # the branch this copy follows (none recorded: the repository's default), each with its own clone
+    repo=$(source_of repo); branch=${want:-$(source_of branch)}; src="$cache/muster-src${branch:+-${branch//\//-}}"
+    if [ -n "$repo" ] && fetch "$repo" "$src" "$branch"; then
+      if [ -n "$want" ]; then { grep -v '^branch=' "$DIR/muster.source"; echo "branch=$want"; } > "$DIR/muster.source.new" && mv "$DIR/muster.source.new" "$DIR/muster.source"; fi
+      if [ "$(code_version "$src")" -gt "$(code_version "$DIR")" ]; then put_code "$src" "$DIR" && echo "code: updated from GitHub" || die "could not replace the code in $DIR"
+      else echo "code: up to date with GitHub"; fi
+    else echo "code: no GitHub access from this machine: passing on what is here" >&2; fi
+  fi
+  # 2. the cluster list: a checkout next to the code if there is exactly one, else our own clone
+  if [ -n "${MUSTER_NODES_DIR:-}" ]; then cluster=$MUSTER_NODES_DIR
+  else
+    for other in "$DIR"/../muster-cluster-* "$DIR"/../muster-roll-*; do [ -f "$other/nodes.conf" ] && clusters+=("$other"); done
+    if [ ${#clusters[@]} -eq 1 ]; then cluster=${clusters[0]}; elif [ -n "$(cluster_source)" ]; then cluster="$cache/muster-cluster"; fi
+  fi
+  if [ -n "$cluster" ] && { [ -e "$cluster/.git" ] || [ -n "$(cluster_source)" ]; } && fetch "$(cluster_source)" "$cluster" && [ -f "$cluster/nodes.conf" ]; then
+    local t; t=$(git -C "$cluster" log -1 --format=%ct -- nodes.conf)
+    if cmp -s "$cluster/nodes.conf" "$CONF"; then echo "cluster: same as GitHub"
+    elif [ "$t" -gt "$(stat -c %Y "$CONF")" ]; then cp -p "$CONF" "$CONF.bak"; cp "$cluster/nodes.conf" "$CONF"; touch -d "@$t" "$CONF"; echo "cluster: updated from GitHub"
+    else echo "cluster: the list here is newer than GitHub's: kept (commit it to the cluster repository if it is right)" >&2; fi
+  else echo "cluster: no GitHub access from this machine: passing on what is here" >&2; fi
+  # 3. remember where things came from, for machines that only get a copy
+  if [ -e "$DIR/.git" ]; then
+    { echo "repo=$(git -C "$DIR" remote get-url origin 2>/dev/null)"
+      branch=$(git -C "$DIR" branch --show-current 2>/dev/null); [ -z "$branch" ] || echo "branch=$branch"
+      [ -n "$cluster" ] && [ -e "$cluster/.git" ] && echo "cluster=$(git -C "$cluster" remote get-url origin 2>/dev/null)"; } > "$DIR/muster.source"
+    # a working checkout here leaves this machine's installed copy behind: bring it along
+    other="$HOME/muster"
+    if [ -d "$other" ] && [ ! "$other" -ef "$DIR" ]; then
+      if [ -e "$other/.git" ]; then   # leave it to git, as on other machines
+        if gh_git -C "$other" pull --ff-only -q >/dev/null 2>&1; then echo "this machine: checkout $other pulled"
+        else echo "this machine: SKIPPED $other (a checkout that could not pull: see git status there)"; fi
+      elif [ "$(code_version "$other")" -gt "$(code_version "$DIR")" ]; then echo "this machine: SKIPPED $other (newer code there)"
+      elif put_code "$DIR" "$other" && cp -p "$CONF" "$other/nodes.conf" && cp "$DIR/muster.source" "$other/"; then echo "this machine: $other updated"
+      else echo "this machine: SKIPPED $other (could not write it)"; fi
+    fi
+  fi
+  # 4. wake the machines that are off, so they get it too (all in service except wol=no)
+  local n asleep=() woken=() rc=0
+  if [ $wake -eq 1 ]; then
+    for n in $(all_nodes); do node_get "$n"; [ $SELF = 1 ] || [ "$WOL" = no ] || is_up || asleep+=("$n"); done
+  fi
+  if [ ${#asleep[@]} -gt 0 ]; then
+    echo "waking: ${asleep[*]}"
+    MUSTER_WAKE_WHY="muster update" bash "$DIR/muster" wake "${asleep[@]}" || true   # one that does not wake is listed as not updated
+    for n in "${asleep[@]}"; do node_get "$n"; is_up && woken+=("$n"); done
+  fi
+  # 5. everyone else, with the code we have now
+  bash "$DIR/muster" sync --code || rc=$?
+  # 6. put back to sleep only what we woke (poweroff refuses claimed machines and ones without poweroff=)
+  if [ ${#woken[@]} -gt 0 ]; then
+    echo "powering off the machines woken for this: ${woken[*]}"
+    bash "$DIR/muster" poweroff "${woken[@]}" || echo "not powered off: see above (those are still on)" >&2
+  fi
+  return $rc
+}
+
+cmd_sync(){
+  local code=0 n items=() rc=0 res; [ "${1:-}" = "--code" ] && code=1
+  local RD="${MUSTER_REMOTE_DIR:-muster}" lh lm; lh=$(sha256sum < "$CONF" | cut -d' ' -f1); lm=$(stat -c %Y "$CONF")
+  local all=(); mapfile -t all < <(all_nodes)
+  local mine=0 theirs note missed=(); [ $code -eq 1 ] && mine=$(code_version "$DIR")
+  for n in "${all[@]}"; do
+    node_get "$n"; res=""; note=""
+    if [ $SELF = 1 ]; then continue; fi
+    if ! is_up || ! nssh true 2>/dev/null; then res=skipped-off
+    else
+      local info rh rm; info=$(nssh "f=$RD/nodes.conf; [ -f \$f ] && echo \"\$(sha256sum < \$f | cut -d' ' -f1) \$(stat -c %Y \$f)\" || echo 'none 0'" 2>/dev/null); read -r rh rm <<<"$info"
+      if [ -z "$rh" ]; then res=failed
+      elif [ "$rh" = "$lh" ]; then res=same
+      elif [ "$rm" -gt "$lm" ] && [ "$rh" != none ]; then   # theirs is newer: take it (keep ours as nodes.conf.bak)
+        if nssh "cat $RD/nodes.conf" > "$CONF.new" 2>/dev/null && [ -s "$CONF.new" ]; then cp -p "$CONF" "$CONF.bak"; touch -d "@$rm" "$CONF.new"; mv "$CONF.new" "$CONF"; lh=$(sha256sum < "$CONF" | cut -d' ' -f1); lm=$rm; res=pulled; else rm -f "$CONF.new"; res=failed; fi
+      elif [ "$rm" -eq "$lm" ] && [ "$rh" != none ]; then res=conflict   # same time, different content: do not guess
+      else
+        if nssh "mkdir -p $RD && cat > $RD/nodes.conf.new && touch -d @$lm $RD/nodes.conf.new && mv $RD/nodes.conf.new $RD/nodes.conf" < "$CONF" 2>/dev/null; then res=pushed; else res=failed; fi
+      fi
+      if [ $code -eq 1 ] && [ "$res" != failed ] && [ "$res" != skipped-off ]; then
+        theirs=$(nssh "d=$RD; $VERSION_SH" 2>/dev/null)
+        if [ "${theirs#* }" = checkout ]; then   # copying over a git checkout would block its own updates
+          if nssh "GIT_TERMINAL_PROMPT=0 git -C $RD pull --ff-only -q" >/dev/null 2>&1; then note="its checkout pulled"
+          else note="has its own checkout that could not pull: code not touched"; missed+=("$n"); fi
+        elif [ "${theirs%% *}" -gt "$mine" ] 2>/dev/null; then note="newer code there: kept"
+        else
+          nssh "mkdir -p $RD && cat > $RD/muster.new && chmod +x $RD/muster.new && mv $RD/muster.new $RD/muster" < "$DIR/muster" 2>/dev/null || res=failed
+          [ -f "$DIR/muster_client.py" ] && { nssh "cat > $RD/muster_client.py" < "$DIR/muster_client.py" 2>/dev/null || res=failed; }
+          if [ -d "$DIR/app" ]; then tar -C "$DIR" -cf - app ADDING_MUSTER.md 2>/dev/null | nssh "mkdir -p $RD && tar -C $RD -xf -" 2>/dev/null || res=failed; fi
+          if [ -d "$DIR/install" ]; then tar -C "$DIR" -cf - install 2>/dev/null | nssh "mkdir -p $RD && tar -C $RD -xf -" 2>/dev/null || res=failed; fi
+          [ -f "$DIR/muster.source" ] && { nssh "cat > $RD/muster.source" < "$DIR/muster.source" 2>/dev/null || res=failed; }
+          [ "$res" != failed ] && [ "$mine" != 0 ] && { nssh "echo $mine > $RD/muster.version" 2>/dev/null || res=failed; }
+        fi
+      fi
+    fi
+    [ $code -eq 1 ] && case $res in skipped-off|failed|conflict) missed+=("$n");; esac
+    case $res in conflict|failed) rc=1;; esac
+    [ $JSON -eq 1 ] || echo "$n: $res${note:+ ($note)}"
+    items+=("{\"name\":$(js "$n"),\"result\":$(js "$res")}")
+  done
+  [ $JSON -eq 1 ] || [ ${#missed[@]} -eq 0 ] || echo "not updated: ${missed[*]} (run again when they are on)"
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}"; fi
+  return $rc
+}
+
+# reap: run on a timer ON EACH MACHINE. Powers this machine off when it has been idle long enough. Safe by default:
+#  dry run unless --apply; only if its nodes.conf line has poweroff=<minutes>; only if wake is verified from off
+#  (cmd_wake or `muster wol-ok`); never while claimed, someone is logged in, or load is high; the power-off happens
+#  while holding a claim, so a job cannot start on it in the same instant. Touch ~/.muster/no-poweroff to veto it.
+# in_use: why this machine counts as in use by a person (prints nothing if it does not). An idle desktop (auto-login,
+# nobody at the keyboard) does not count. Anything that cannot be read counts as in use.
+in_use(){
+  if [ -n "${MUSTER_USERS_CMD:-}" ] || ! command -v loginctl >/dev/null 2>&1; then
+    [ "$(bash -c "${MUSTER_USERS_CMD:-who | wc -l}")" -gt 0 ] && echo "someone is logged in"; return 0
+  fi
+  local ids id k v class type remote name display st ms limit=$(( ${MUSTER_INPUT_IDLE:-6} * 60000 ))   # minutes; longer than the timer interval
+  ids=$(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}') || { echo "cannot list login sessions"; return 0; }
+  for id in $ids; do
+    class=""; type=""; remote=""; name=""; display=""; st=""
+    while IFS='=' read -r k v; do case $k in Class) class=$v;; Type) type=$v;; Remote) remote=$v;; Name) name=$v;; Display) display=$v;; State) st=$v;; esac
+    done < <(loginctl show-session "$id" -p Class -p Type -p Remote -p Name -p Display -p State 2>/dev/null)
+    case $class in user|user-early|"") ;; *) continue;; esac   # login screen, service manager, background jobs
+    [ "$st" = closing ] && continue
+    if [ "$remote" = yes ]; then echo "someone is logged in over the network"; return 0; fi
+    if [ "$type" != x11 ]; then echo "someone is logged in (${type:-unknown} session: idle time unknown)"; return 0; fi
+    ms=""; [ "$name" = "$(id -un)" ] && ms=$(x_idle_ms "$display")
+    [[ $ms =~ ^[0-9]+$ ]] || { echo "cannot tell if the desktop is in use (is xprintidle installed?)"; return 0; }
+    [ "$ms" -lt $limit ] && { echo "keyboard or mouse used recently"; return 0; }
+  done
+  if grep -qs RUNNING "${MUSTER_ASOUND:-/proc/asound}"/card*/pcm*p/sub*/status; then echo "audio is playing"; return 0; fi
+  # programs that told the system not to sleep or shut down
+  if command -v busctl >/dev/null 2>&1; then
+    v=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager BlockInhibited 2>/dev/null | cut -d'"' -f2)
+    case ":$v:" in *:sleep:*|*:idle:*|*:shutdown:*) echo "a program asked the machine to stay on";; esac
+  fi
+  return 0
+}
+x_idle_ms(){ # x_idle_ms <display>: milliseconds since the last keyboard or mouse input; the reap timer has no desktop environment of its own
+  local d=$1 auth="" p e
+  [ -n "$d" ] || return 0
+  for p in $(pgrep -u "$(id -u)" 2>/dev/null); do
+    e=$(tr '\0' '\n' 2>/dev/null < "/proc/$p/environ") || continue
+    grep -qx "DISPLAY=$d\(\.0\)\?" <<<"$e" || continue
+    auth=$(sed -n 's/^XAUTHORITY=//p' <<<"$e"); [ -n "$auth" ] && break
+  done
+  DISPLAY=$d XAUTHORITY=${auth:-$HOME/.Xauthority} timeout 5 xprintidle 2>/dev/null || true
+}
+
+cmd_reap(){
+  local apply=0 all=() n selfname="" busy="" why="" state="${MUSTER_STATE_DIR:-$HOME/.muster}"
+  [ "${1:-}" = "--apply" ] && apply=1
+  mapfile -t all < <(all_nodes)
+  for n in "${all[@]}"; do node_get "$n"; [ $SELF = 1 ] && { selfname=$n; break; }; done
+  local act=none
+  if [ -z "$selfname" ]; then why="this machine is not in nodes.conf"
+  elif [ "$POWEROFF" -le 0 ]; then why="no poweroff=<minutes> set for $selfname"
+  elif [ "$WOL" = no ]; then why="wol=no: could not be woken again"
+  elif grep -qi microsoft /proc/sys/kernel/osrelease; then why="WSL: powering off would only stop WSL, not Windows"
+  elif [ ! -f "$state/wol-verified" ]; then why="wake not verified yet (run: muster wol-ok $selfname after a successful wake)"
+  elif [ -e "$state/no-poweroff" ]; then why="vetoed by $state/no-poweroff"
+  elif [ -n "$(claim_info)" ]; then why="claimed"
+  elif busy=$(in_use); [ -n "$busy" ]; then why="$busy"
+  elif awk -v l="$(cut -d' ' -f1 /proc/loadavg)" -v b="$BUSY_LOAD" 'BEGIN{exit !(l>b)}'; then why="load is high"
+  fi
+  if [ -n "$why" ]; then
+    [ -n "$selfname" ] && [ -f "$state/idle-since" ] && rm -f "$state/idle-since"   # activity resets the idle clock
+  else
+    mkdir -p "$state"; local now; now=$(date +%s)
+    [ -f "$state/idle-since" ] || echo "$now" > "$state/idle-since"
+    local idle=$(( (now - $(cat "$state/idle-since")) / 60 ))
+    if [ $idle -lt "$POWEROFF" ]; then why="idle for $idle of $POWEROFF minutes"; act=wait
+    elif [ $apply -eq 0 ]; then why="would power off now (dry run; add --apply)"; act=would-poweroff
+    elif claim_node reaper 300; then
+      rm -f "$state/idle-since"; act=poweroff; why="idle for $idle minutes"
+      [ $JSON -eq 1 ] || echo "$selfname: powering off ($why)"
+      if bash -c "${MUSTER_POWEROFF_CMD:-sudo -n systemctl poweroff}"; then
+        [ $JSON -eq 1 ] && printf '{"ok":true,"action":"poweroff","node":%s,"reason":%s}\n' "$(js "$selfname")" "$(js "$why")"
+        return 0
+      fi
+      release_one; act=failed; why="power-off command failed (needs sudo permission for systemctl poweroff)"
+    else why="a job claimed it just now"; act=none; fi
+  fi
+  if [ $JSON -eq 1 ]; then printf '{"ok":%s,"action":%s,"node":%s,"reason":%s}\n' "$([ "$act" != failed ] && echo true || echo false)" "$(js "$act")" "$(js "${selfname:-}")" "$(js "$why")"
+  else echo "reap: $act ($why)"; fi
+  [ "$act" != failed ]
+}
+
+# release_one: release the claim on the current node (node_get already done). 0 released or none, 3 belongs to
+# someone else. $force=1 releases regardless of owner.
+force=0
+release_one(){
+  nssh "flock /tmp/muster.lock sh -c '
+    [ -d /tmp/muster.claim ] || exit 0
+    read o j s t < /tmp/muster.claim/info 2>/dev/null
+    if [ $force = 1 ] || [ -z \"\$o\" ] || [ \"\$o\" = \"$OWNER\" ] || [ \"\$o\" = \"$OLD_OWNER\" ]; then rm -rf /tmp/muster.claim; else exit 3; fi
+  '" 2>/dev/null
+}
+cmd_release(){
+  local n rc=0 items=() r nodes=(); force=0
+  for n in "$@"; do if [ "$n" = "-f" ]; then force=1; else nodes+=("$n"); fi; done   # -f may come before or after the names
+  for n in "${nodes[@]}"; do
+    node_get "$n"; release_one; r=$?
+    case $r in
+      0) [ $JSON -eq 1 ] || echo "$n: released"; items+=("{\"name\":$(js "$n"),\"result\":\"released\"}");;
+      3) [ $JSON -eq 1 ] || echo "$n: NOT released: claimed by someone else (use -f to force)" >&2
+         items+=("{\"name\":$(js "$n"),\"result\":\"claimed-by-other\"}"); [ $rc -eq 4 ] || rc=1;;
+      *) [ $JSON -eq 1 ] || echo "$n: release failed" >&2
+         items+=("{\"name\":$(js "$n"),\"result\":\"failed\"}"); rc=4;;
+    esac
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}"; fi
+  return $rc
+}
+
+# renew <node...> [-t SECONDS]: start the clock of a claim again, for a long job (or a keep-alive). Only a live claim of
+# this caller's own is renewed: another owner's is never touched, and one that already ran out is not revived (the
+# machine may have been given to someone else in between).
+renew_one(){
+  nssh "flock /tmp/muster.lock sh -c '
+    [ -r /tmp/muster.claim/info ] || exit 2
+    read o j s t < /tmp/muster.claim/info
+    case \"\$s\$t\" in *[!0-9]*|\"\") exit 2;; esac
+    [ \"\$o\" = \"$OWNER\" ] || [ \"\$o\" = \"$OLD_OWNER\" ] || exit 3
+    [ \$(( \$(date +%s) - s )) -lt \$t ] || exit 2
+    echo \"\$o \$j \$(date +%s) $1\" > /tmp/muster.claim/info.new && mv /tmp/muster.claim/info.new /tmp/muster.claim/info
+  '" 2>/dev/null
+}
+cmd_renew(){
+  local nodes=() ttl=86400 n rc=0 items=() r res
+  while [ $# -gt 0 ]; do case $1 in -t) ttl=${2:-}; shift 2;; *) nodes+=("$1"); shift;; esac; done
+  [[ $ttl =~ ^[0-9]+$ ]] || die "ttl must be whole seconds: $ttl"
+  [ ${#nodes[@]} -gt 0 ] || die "renew: no nodes given"
+  for n in "${nodes[@]}"; do
+    node_get "$n"; renew_one "$ttl"; r=$?
+    case $r in
+      0) res=renewed; [ $JSON -eq 1 ] || echo "$n: renewed for ${ttl}s";;
+      2) res=no-live-claim; rc=1; [ $JSON -eq 1 ] || echo "$n: NOT renewed: no live claim (never made, released, or already ran out)" >&2;;
+      3) res=claimed-by-other; rc=1; [ $JSON -eq 1 ] || echo "$n: NOT renewed: claimed by someone else" >&2;;
+      *) res=failed; rc=4; [ $JSON -eq 1 ] || echo "$n: renew failed (no ssh answer?)" >&2;;
+    esac
+    items+=("{\"name\":$(js "$n"),\"result\":\"$res\"}")
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s],"ttl_s":%s}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}" "$ttl"; fi
+  return $rc
+}
+
+cmd_run(){ # muster run a,b,c -- cmd...   (wake, claim, run, release)
+  [ $JSON -eq 0 ] || die "run does not support --json (use wake and claim, then run your command yourself)"
+  local IFS=,; local nodes=($1); unset IFS; shift; [ "${1:-}" = "--" ] && shift
+  [ $# -gt 0 ] || die "run: no command given"
+  MUSTER_WAKE_WHY="muster run $(safe "$*" 40)" cmd_wake "${nodes[@]}" || return $?
+  cmd_claim "${nodes[@]}" -j "$(safe "$*")" || return $?
+  RUN_NODES=("${nodes[@]}")   # global: the exit trap runs after this function's locals are gone
+  trap 'cmd_release "${RUN_NODES[@]}"' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM   # Ctrl-C / kill: leave through the EXIT trap so the claim is released
+  MUSTER_NODES="${nodes[*]}" "$@"
+}
+
+cmd_list(){   # in-service machines; --all adds the ones marked down (JSON always shows all, with "down")
+  local all=0; [ "${1:-}" = "--all" ] && all=1
+  if [ $JSON -eq 1 ]; then
+    local n items=(); while read -r n; do node_get "$n"; items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"user\":$(js "$USER"),\"down\":$([ $DOWN = 1 ] && echo true || echo false),\"os\":$(js "$NODEOS")}"); done < <(all_nodes_every)
+    local IFS=,; printf '{"ok":true,"nodes":[%s]}\n' "${items[*]:-}"
+  elif [ $all -eq 1 ]; then
+    local n; while read -r n; do node_get "$n"; if [ $DOWN = 1 ]; then printf '%s  (out of service)\n' "$n"; else echo "$n"; fi; done < <(all_nodes_every)
+  else all_nodes; fi
+}
+
+# whoami: is this machine in the cluster (its own in-service line in nodes.conf)? Local only. Exit 0 yes, 1 no.
+cmd_whoami(){
+  local n; while read -r n; do
+    node_get "$n"; [ $SELF = 1 ] || continue
+    if [ $JSON -eq 1 ]; then printf '{"ok":true,"enrolled":true,"name":%s,"host":%s}\n' "$(js "$n")" "$(js "$HOST")"; else echo "$n"; fi
+    return 0
+  done < <(all_nodes)
+  [ $JSON -eq 1 ] && printf '{"ok":true,"enrolled":false}\n'
+  return 1
+}
+
+# ---- fault flags: a tool (or a person) that finds a machine or one of its GPUs misbehaving records it here, so that
+# `acquire` stops offering it. Muster only stores and enforces what it is told; it never flags anything itself and a flag
+# is only cleared by `unflag`. Kept on the machine in ~/.muster/flags.tsv (tab separated: id epoch gpu jobs reporter
+# reason), with a history in flags.log, and carried in the machine's profile, so a machine that is off keeps its flags.
+#   muster flag NODE --reason TEXT [--gpu N] [--for image,video] [--by NAME]   --gpu = number in `muster profile` (none = the whole machine)
+#   muster unflag NODE ID... | --all [--by NAME] [--reason TEXT]
+#   muster flags [NODE...] [--history]
+# acquire skips flagged GPUs for --need-gpu, and flagged machines, unless --include-flagged. A flag with --for only counts
+# when the caller names the job with acquire --for; a flag without it counts for every job.
+clean_text(){ local s=${1//[^A-Za-z0-9 .,:_()\/@=+-]/ }; s=$(printf '%s' "$s" | tr -s ' '); printf '%s' "${s:0:${2:-200}}"; }
+# What runs on the machine (as a script on stdin, values as arguments, so nothing is ever built into a shell line).
+read -r -d '' FLAG_SCRIPT <<'EOS'
+ep=$1; gpu=$2; jobs=$3; by=$4; reason=$5
+mkdir -p ~/.muster; f=~/.muster/flags.tsv; touch "$f"
+while :; do id="f$((RANDOM % 9000 + 1000))"; grep -q "^$id"$'\t' "$f" || break; done
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$ep" "$gpu" "$jobs" "$by" "$reason" >> "$f"
+printf '%s\tflag\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ep" "$id" "$ep" "$gpu" "$jobs" "$by" "$reason" >> ~/.muster/flags.log
+echo "$id"
+EOS
+read -r -d '' UNFLAG_SCRIPT <<'EOS'
+ep=$1; all=$2; by=$3; why=$4; shift 4; ids=" $* "
+f=~/.muster/flags.tsv; [ -s "$f" ] || exit 0
+: > "$f.new"
+while IFS=$'\t' read -r i e g j b r; do
+  if [ "$all" = 1 ] || case "$ids" in *" $i "*) true;; *) false;; esac; then
+    printf '%s\tunflag\t%s\t%s\t%s\t%s\t%s\tcleared by %s: %s\n' "$ep" "$i" "$e" "$g" "$j" "$b" "$by" "$why" >> ~/.muster/flags.log; echo "$i"
+  else printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$e" "$g" "$j" "$b" "$r" >> "$f.new"; fi
+done < "$f"
+mv "$f.new" "$f"
+EOS
+cmd_flag(){
+  local n="" gpu="-" jobs="*" reason="" by="$OWNER" id ep line a
+  while [ $# -gt 0 ]; do case $1 in
+    --gpu) gpu=${2:-}; shift 2;; --for) jobs=${2:-}; shift 2;; --reason) reason=$(clean_text "${2:-}"); shift 2;; --by) by=$(safe "${2:-}" 60); shift 2;;
+    -*) die "flag: unknown option $1";; *) [ -z "$n" ] && n=$1 || die "flag: one machine at a time"; shift;; esac; done
+  [ -n "$n" ] || die "flag: no machine given"; [ -n "$reason" ] || die "flag: --reason is required (what went wrong, so it can be cleared later)"
+  [ "$gpu" = "-" ] || [[ $gpu =~ ^[0-9]+$ ]] || die "flag: --gpu is the GPU's number in 'muster profile'"
+  [[ $jobs == "*" || $jobs =~ ^[A-Za-z0-9_,-]+$ ]] || die "flag: --for takes job kinds such as image,video"
+  node_get "$n"
+  if ! is_up || ! nssh true 2>/dev/null; then
+    if [ $JSON -eq 1 ]; then printf '{"ok":false,"error":"unreachable"}\n'; else echo "flag: $n is not reachable, so the flag cannot be stored there (a machine that must not be used at all can be marked 'down' in nodes.conf)" >&2; fi; return 4; fi
+  ep=$(date +%s)
+  id=$(nssh "bash -s -- '$ep' '$gpu' '$jobs' '$by' '$reason'" <<<"$FLAG_SCRIPT" 2>/dev/null) && [ -n "$id" ] || { echo "flag: could not write it on $n" >&2; return 1; }
+  node_profile "$n" >/dev/null 2>&1   # refresh the remembered copy
+  if [ $JSON -eq 1 ]; then printf '{"ok":true,"node":%s,"id":%s,"gpu":%s,"for":%s,"by":%s,"reason":%s}\n' "$(js "$n")" "$(js "$id")" "$([ "$gpu" = "-" ] && echo null || echo "$gpu")" "$(js "$jobs")" "$(js "$by")" "$(js "$reason")"
+  else echo "$n: flagged ($id)$([ "$gpu" != "-" ] && echo " gpu $gpu" || echo " whole machine")$([ "$jobs" != "*" ] && echo " for $jobs"): $reason"; fi
+}
+cmd_unflag(){
+  local n="" ids=() all=0 by="$OWNER" reason="cleared" ep id removed=0 gone a
+  while [ $# -gt 0 ]; do case $1 in
+    --all) all=1; shift;; --by) by=$(safe "${2:-}" 60); shift 2;; --reason) reason=$(clean_text "${2:-}"); shift 2;;
+    -*) die "unflag: unknown option $1";; *) if [ -z "$n" ]; then n=$1; else ids+=("$1"); fi; shift;; esac; done
+  [ -n "$n" ] || die "unflag: no machine given"; [ $all -eq 1 ] || [ ${#ids[@]} -gt 0 ] || die "unflag: say which flag (its id, see 'muster flags $n') or --all"
+  for id in "${ids[@]:-}"; do [ -z "$id" ] || [[ $id =~ ^[A-Za-z0-9]+$ ]] || die "unflag: bad flag id: $id"; done
+  node_get "$n"
+  if ! is_up || ! nssh true 2>/dev/null; then
+    if [ $JSON -eq 1 ]; then printf '{"ok":false,"error":"unreachable"}\n'; else echo "unflag: $n is not reachable; the flag stays until it is on and this is run again" >&2; fi; return 4; fi
+  ep=$(date +%s)
+  gone=$(nssh "bash -s -- '$ep' '$all' '$by' '$reason' ${ids[*]:-}" <<<"$UNFLAG_SCRIPT" 2>/dev/null)
+  removed=$(printf '%s' "$gone" | grep -c .)
+  node_profile "$n" >/dev/null 2>&1
+  if [ $JSON -eq 1 ]; then printf '{"ok":%s,"node":%s,"cleared":%s}\n' "$([ $removed -gt 0 ] && echo true || echo false)" "$(js "$n")" "$removed"
+  else [ $removed -gt 0 ] && echo "$n: cleared $removed flag(s): $(echo $gone)" || echo "$n: no such flag" >&2; fi
+  [ $removed -gt 0 ]
+}
+cmd_flags(){
+  local hist=0 n items=() a names=() any=0 l id ep gpu jobs by reason
+  for a in "$@"; do case $a in --history) hist=1;; -*) die "flags: unknown option $a";; *) names+=("$a");; esac; done
+  [ ${#names[@]} -gt 0 ] || mapfile -t names < <(all_nodes_every)
+  for n in "${names[@]}"; do
+    if [ $hist -eq 1 ]; then node_get "$n"; is_up && nssh true 2>/dev/null || { echo "$n: not reachable" >&2; continue; }
+      nssh 'cat ~/.muster/flags.log 2>/dev/null' | while IFS= read -r l; do echo "$n: $l"; done; continue; fi
+    node_profile "$n" >/dev/null 2>&1 || true; flags_of_prof
+    for l in "${FLAGLINES[@]:-}"; do [ -n "$l" ] || continue; IFS='|' read -r id ep gpu jobs by reason <<<"$l"; any=1
+      if [ $JSON -eq 1 ]; then items+=("{\"node\":$(js "$n"),\"id\":$(js "$id"),\"since\":$(num "$ep"),\"gpu\":$([ "$gpu" = "-" ] && echo null || num "$gpu"),\"for\":$(js "$jobs"),\"by\":$(js "$by"),\"reason\":$(js "$reason")}")
+      else printf '%-*s %-6s %s %-14s by %s, %s: %s\n' "$NW" "$n" "$id" "$([ "$gpu" = "-" ] && echo "machine" || echo "gpu $gpu ")" "$([ "$jobs" = "*" ] && echo "all jobs" || echo "for $jobs")" "$by" "$(date -d "@$ep" '+%Y-%m-%d' 2>/dev/null)" "$reason"; fi
+    done
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"flags":[%s]}\n' "${items[*]:-}"; elif [ $hist -eq 0 ] && [ $any -eq 0 ]; then echo "no fault flags"; fi
+}
+
+# ---- wakes: the wake log kept on each machine (when Muster woke it, who sent the wake, what for). Not recorded: a machine
+# switched on by hand or by another tool. Last 50 wakes are kept.   muster wakes [NODE...]
+cmd_wakes(){
+  local n ep by why items=() any=0; names_or_all "$@"
+  for n in "${NAMES[@]}"; do
+    node_get "$n"; is_up && nssh true 2>/dev/null || { [ $JSON -eq 1 ] || echo "$n: not reachable" >&2; continue; }
+    while IFS=$'\t' read -r ep by why; do [[ $ep =~ ^[0-9]+$ ]] || continue; any=1
+      if [ $JSON -eq 1 ]; then items+=("{\"node\":$(js "$n"),\"at\":$ep,\"by\":$(js "$by"),\"for\":$(js "$why")}")
+      else printf '%-*s %s  by %s  for: %s\n' "$NW" "$n" "$(date -d "@$ep" '+%Y-%m-%d %H:%M' 2>/dev/null)" "$by" "$why"; fi
+    done < <(nssh 'cat ~/.muster/wakes.log 2>/dev/null')
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"wakes":[%s]}\n' "${items[*]:-}"; elif [ $any -eq 0 ]; then echo "no wakes recorded"; fi
+}
+
+# ---- notes: the shared notebook. Tools write down what they learned about a machine (a measured speed, a quirk) so that other
+# tools, and later runs, can read it and skip work. Muster stores and lists entries; it never interprets them. Kept on the machine
+# that runs Muster (for Windows PCs: the gateway) in $MUSTER_STATE_DIR/notebook.tsv (fields separated by character 31; default ~/.muster), newest 2000.
+#   muster notes add --tool T --task LABEL --node N --value NUMBER [--unit U] [--card NAME] [--cond TEXT] [--note TEXT]
+#   (any text may be written b64:BASE64 so that spaces and quotes survive a Windows shim or ssh)
+#   muster notes [list] [--node N] [--tool T] [--task LABEL-PREFIX] [--limit K]        (default: newest 200)
+# Entry format v1: at (epoch), by (who wrote it), tool, task, node, card, value, unit, cond (the conditions: model, driver, what else was
+# running), note (plain words: what was done, what was learned). Labels: see README, "The shared notebook".
+ct(){ clean_text "$@" | sed 's/^ *//; s/ *$//'; }   # clean_text, without the spaces left where quotes were
+unb64(){ case $1 in b64:*) printf '%s' "${1#b64:}" | base64 -d 2>/dev/null || printf '%s' "";; *) printf '%s' "$1";; esac; }   # text may come as b64:... (safe through any shell or shim)
+cmd_notes(){
+  local sub=list; case "${1:-}" in add|list) sub=$1; shift;; esac
+  local dir="${MUSTER_STATE_DIR:-$HOME/.muster}" f tool="" task="" node="" card="" value="" unit="" cond="" note="" limit=200
+  f=$dir/notebook.tsv
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --tool) tool=${2:-}; shift 2;; --task) task=${2:-}; shift 2;; --node) node=${2:-}; shift 2;; --card) card=${2:-}; shift 2;;
+      --value) value=${2:-}; shift 2;; --unit) unit=${2:-}; shift 2;; --cond) cond=${2:-}; shift 2;; --note) note=${2:-}; shift 2;;
+      --limit) limit=${2:-200}; shift 2;; *) die "notes: unknown argument $1";;
+    esac
+  done
+  case $sub in
+    add)
+      tool=$(unb64 "$tool"); task=$(unb64 "$task"); card=$(unb64 "$card"); unit=$(unb64 "$unit"); cond=$(unb64 "$cond"); note=$(unb64 "$note")
+      [ -n "$tool" ] && [ -n "$task" ] && [ -n "$node" ] && [ -n "$value" ] || die "notes add needs --tool, --task, --node and --value"
+      [[ $value =~ ^-?[0-9]+(\.[0-9]+)?$ ]] || die "notes add: --value must be a number (words go in --note)"
+      all_nodes_every | grep -qx -- "$node" || die "notes add: $node is not a machine in nodes.conf"
+      mkdir -p "$dir"
+      ( flock 9
+        printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$(date +%s)" "$OWNER" "$(ct "$tool" 40)" "$(ct "$task" 80)" "$node" \
+          "$(ct "$card" 80)" "$value" "$(ct "$unit" 40)" "$(ct "$cond" 200)" "$(ct "$note" 400)" >> "$f"
+        if [ "$(wc -l < "$f")" -gt 2200 ]; then tail -n 2000 "$f" > "$f.new" && mv "$f.new" "$f"; fi
+      ) 9>"$dir/notebook.lock"
+      if [ $JSON -eq 1 ]; then printf '{"ok":true}\n'; else echo "noted: $task on $node = $value $unit"; fi;;
+    list)
+      local items=() at by t k n c v u cd nt any=0 lines
+      [[ $limit =~ ^[0-9]+$ ]] || die "notes: --limit must be a number"
+      [ -r "$f" ] && lines=$(tail -n 2000 "$f" | tac | head -n 100000) || lines=""
+      while IFS=$'\037' read -r at by t k n c v u cd nt; do
+        [[ $at =~ ^[0-9]+$ ]] || continue
+        [ -z "$node" ] || [ "$n" = "$node" ] || continue
+        [ -z "$tool" ] || [ "$t" = "$tool" ] || continue
+        [ -z "$task" ] || [[ $k == "$task"* ]] || continue
+        any=$((any+1)); [ $any -le "$limit" ] || break
+        if [ $JSON -eq 1 ]; then
+          items+=("{\"v\":1,\"at\":$at,\"by\":$(js "$by"),\"tool\":$(js "$t"),\"task\":$(js "$k"),\"node\":$(js "$n"),\"card\":$(js "$c"),\"value\":$v,\"unit\":$(js "$u"),\"cond\":$(js "$cd"),\"note\":$(js "$nt")}")
+        else
+          printf '%s  %-*s %-28s %s%s %s  [%s]%s\n' "$(date -d "@$at" '+%Y-%m-%d %H:%M' 2>/dev/null)" "$NW" "$n" "$k" "$v" "${u:+ }$u" "${c:+(card: $c)}" "$t" "${nt:+  — $nt}"
+        fi
+      done <<<"$lines"
+      if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"notes":[%s]}\n' "${items[*]:-}"; elif [ $any -eq 0 ]; then echo "no notes"; fi;;
+  esac
+}
+
+# ---- init: put a nodes.conf on a machine that has none. SOURCE is a path to a nodes.conf, or a GitHub repository that
+# holds one (OWNER/REPO, OWNER/REPO:path/in/repo, or a github.com URL; a private one needs `gh auth login` or git
+# credentials). With no SOURCE it asks (terminal only). The file is dated like the repository's last change to it,
+# because `muster sync` keeps the newest copy and a fresh download is "now". The source is remembered in
+# $MUSTER_STATE_DIR/source (default ~/.muster/source). Replacing an existing list needs --force (old one: nodes.conf.bak).
+valid_conf(){ # valid_conf <file>: every machine line is "name mac host [user] [options]" with a real MAC, and there is one
+  local n m h c=0 rest; while read -r n m h rest; do
+    case $n in \#*|"") continue;; esac
+    [[ $m =~ ^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$ ]] && [ -n "$h" ] || return 1
+    c=$((c+1)); done < "$1"; [ $c -gt 0 ]
+}
+fetch_repo(){ # fetch_repo <spec> <outfile>: prints the date of the file's last change; 1 = not found, 2 = bad spec
+  local spec=$1 out=$2 repo path=nodes.conf stamp="" t
+  spec=${spec#https://github.com/}; spec=${spec#http://github.com/}; spec=${spec#github.com/}; spec=${spec%.git}; spec=${spec%/}
+  case $spec in *:*) repo=${spec%%:*}; path=${spec#*:};; *) repo=$spec;; esac
+  [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || return 2
+  [[ $path =~ ^[A-Za-z0-9._/-]+$ ]] && [[ $path != *..* ]] || return 2
+  if command -v gh >/dev/null 2>&1; then
+    gh api "repos/$repo/contents/$path" --jq .content 2>/dev/null | base64 -d > "$out" 2>/dev/null
+    [ -s "$out" ] && stamp=$(gh api "repos/$repo/commits?path=$path&per_page=1" --jq '.[0].commit.committer.date' 2>/dev/null)
+  fi
+  if [ ! -s "$out" ] && command -v git >/dev/null 2>&1; then
+    t=$(mktemp -d)
+    if GIT_TERMINAL_PROMPT=0 git clone -q "https://github.com/$repo.git" "$t/r" 2>/dev/null && [ -f "$t/r/$path" ]; then
+      cp "$t/r/$path" "$out"; stamp=$(git -C "$t/r" log -1 --format=%cI -- "$path" 2>/dev/null)
+    fi; rm -rf "$t"
+  fi
+  [ -s "$out" ] || return 1
+  printf '%s' "$stamp"
+}
+cmd_init(){
+  local force=0 src="" a sd="${MUSTER_STATE_DIR:-$HOME/.muster}" tmp stamp="" p me
+  for a in "$@"; do case $a in --force) force=1;; -*) die "init: unknown option $a";; *) src=$a;; esac; done
+  if [ -r "$CONF" ] && [ $force -eq 0 ]; then die "init: $CONF already exists ($(all_nodes_every | wc -l) machines). --force replaces it (the old one is kept as nodes.conf.bak)"; fi
+  if [ -z "$src" ]; then
+    if [ -t 0 ] && [ -t 2 ]; then
+      local def=""; [ -s "$sd/source" ] && def=$(head -1 "$sd/source")
+      echo "This machine has no Muster machine list ($CONF)." >&2
+      echo "Give the path to a nodes.conf, or a GitHub repository that holds one (OWNER/REPO, or a github.com URL)." >&2
+      printf 'Source%s: ' "${def:+ [$def]}" >&2; read -r src; src=${src:-$def}
+    fi
+    [ -n "$src" ] || die "init: no source given (muster init PATH-or-OWNER/REPO)"
+  fi
+  tmp=$(mktemp); p=${src/#\~/$HOME}
+  if [ -f "$p" ]; then tr -d '\r' < "$p" > "$tmp"; stamp="@$(stat -c %Y "$p" 2>/dev/null)"; [ "$stamp" = "@" ] && stamp=""
+  else
+    fetch_repo "$src" "$tmp" > "$tmp.d"; local rc=$?; stamp=$(cat "$tmp.d" 2>/dev/null); rm -f "$tmp.d"
+    [ $rc -eq 0 ] || { rm -f "$tmp"; die "init: could not read $src (a file path, or a GitHub repository; a private one needs 'gh auth login')"; }
+    tr -d '\r' < "$tmp" > "$tmp.n"; mv "$tmp.n" "$tmp"
+  fi
+  valid_conf "$tmp" || { rm -f "$tmp"; die "init: $src is not a nodes.conf (each machine line needs: name mac host user)"; }
+  mkdir -p "$(dirname "$CONF")" "$sd"
+  [ -f "$CONF" ] && cp -p "$CONF" "$CONF.bak"
+  cat "$tmp" > "$CONF"; rm -f "$tmp"
+  if [ -n "$stamp" ]; then touch -d "$stamp" "$CONF" 2>/dev/null || stamp=""; fi
+  printf '%s\n' "$src" > "$sd/source"
+  echo "nodes.conf installed: $(all_nodes_every | wc -l) machines, dated ${stamp:-now}${stamp:+ (its last change in the source)}, source remembered."
+  me=$(cmd_whoami 2>/dev/null) && echo "This machine is the node '$me'." || echo "This machine is not in the list, so it works as a caller: it can wake, claim and use the others and is never claimed itself."
+  echo "Next: muster doctor   (checks that each machine can be reached and is set up)"
+}
+
+# ---- doctor: for every machine in nodes.conf: is it on, can this machine log in without a password, is Muster there,
+# is it profiled, is it claimed. Prints the command that fixes what is wrong. Exit 0 = all in service are fine
+# (a machine that is simply off is not a fault), 1 = something needs fixing.
+# What `doctor` asks each machine (key=value lines): Muster there, sudo, flock, python, when it booted, whether the auto-power-off
+# timer and its sudo rule are installed, the timer's last verdict, and the last line of the wake log (epoch, who, what for).
+read -r -d '' DOCTOR_SCRIPT <<'EOS'
+m=no; [ -x ~/muster/muster ] && m=yes
+s=no; sudo -n true 2>/dev/null && s=yes
+f=no; command -v flock >/dev/null 2>&1 && f=yes
+p=no; command -v python3 >/dev/null 2>&1 && p=yes
+echo "m=$m"; echo "s=$s"; echo "f=$f"; echo "p=$p"
+now=$(date +%s); echo "now=$now"
+echo "boot=${MUSTER_TEST_BOOT:-$(( now - $(cut -d. -f1 /proc/uptime) ))}"
+echo "timer=$(systemctl is-enabled muster-reap.timer 2>/dev/null || echo none)"
+r=no; sudo -n -l /usr/bin/systemctl poweroff >/dev/null 2>&1 && r=yes; echo "rule=$r"
+echo "lastreap=$(journalctl -u muster-reap.service -n 5 --no-pager -o short-iso 2>/dev/null | grep -E 'reap:|powering off' | tail -1 | sed 's/^\([0-9T:-]*\)[+-][0-9:]* [^ ]* [^ ]*: /\1 /')"
+echo "wake=$(tail -n 1 ~/.muster/wakes.log 2>/dev/null)"
+x=n/a; if loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}' | while read -r i; do [ "$(loginctl show-session "$i" -p Type --value 2>/dev/null)" = x11 ] && [ "$(loginctl show-session "$i" -p Class --value 2>/dev/null)" = user ] && exit 7; done; [ $? -eq 7 ]; then x=ok; command -v xprintidle >/dev/null 2>&1 || x=missing; fi
+echo "xidle=$x"
+true
+EOS
+fmt_dur(){ local t=${1:-0} d h m; d=$((t/86400)); h=$((t%86400/3600)); m=$((t%3600/60)); if [ $d -gt 0 ]; then echo "${d}d${h}h"; elif [ $h -gt 0 ]; then printf '%dh%02dm' $h $m; else echo "${m}m"; fi; }
+fmt_time(){ date -d "@$1" '+%H:%M' 2>/dev/null || echo "$1"; }
+
+cmd_doctor(){
+  local n items=() bad=0 fixes=() whyon=() sd="${MUSTER_STATE_DIR:-$HOME/.muster}" me j t tools="" up sshs mus sudo flk py prof claim fix err rc info a b c d ci
+  local aotxt lrtxt upsecs upfor autooff because wokenby wokenfor wokenat lastreap wep wby wwhy line
+  j=$JSON; JSON=0; me=$(cmd_whoami 2>/dev/null) || me=""; JSON=$j
+  if [ $JSON -eq 0 ]; then
+    for t in ssh ping python3 git gh; do command -v $t >/dev/null 2>&1 && tools+="$t " || tools+="(no $t) "; done
+    if [ -n "$CALLER" ]; then echo "caller: $CALLER, through the gateway $(hostname)${me:+ (the node $me)}"
+    elif [ -n "$me" ]; then echo "this machine: $(hostname), the node $me"; else echo "this machine: $(hostname), not in the list (a caller only)"; fi
+    echo "nodes.conf:   $CONF, $(all_nodes_every | wc -l) machines, changed $(date -r "$CONF" '+%Y-%m-%d %H:%M' 2>/dev/null), source: $(head -1 "$sd/source" 2>/dev/null || echo 'not recorded (muster init)')"
+    echo "tools here:   $tools"; echo
+    printf '%-*s %-4s %-12s %-8s %-8s %-8s %-8s %-9s %s\n' "$NW" machine on login muster sudo profiled "on for" auto-off claim
+  fi
+  names_or_every "$@"
+  local srcs=() dests=() between=() mesh_ok=0 mesh_bad=() src dst res targets
+  for n in "${NAMES[@]}"; do
+    node_get "$n"; up=no; sshs=-; mus=-; sudo=-; flk=-; py=-; prof=no; claim=-; fix=""; upsecs=""; upfor=""; autooff="-"; because=""; wokenby=""; wokenfor=""; wokenat=""; lastreap=""
+    [ -s "$sd/profiles/$n.kv" ] && prof=yes
+    if [ $DOWN = 1 ]; then sshs=out-of-service
+    elif ! is_up; then sshs=off; fix="muster wake $n"; [ "$WOL" = no ] && fix="switch it on by hand (wol=no)"
+    else
+      up=yes
+      if [ $SELF = 1 ]; then sshs=local
+      else
+        err=$($SSH "$USER@$HOST" true 2>&1 >/dev/null); rc=$?
+        if [ $rc -eq 0 ]; then sshs=ok
+        else case $err in
+          *"HOST IDENTIFICATION HAS CHANGED"*|*"Host key verification failed"*) sshs=host-key; bad=1
+            fix="the machine's ssh key differs from the one remembered here: if it was reinstalled, run: ssh-keygen -R $HOST";;
+          *"Permission denied"*) sshs=key-denied; bad=1
+            fix="muster authorize --apply   (from a machine that can reach it), or once by hand: ssh-copy-id $USER@$HOST";;
+          *) sshs=unreachable; bad=1; fix="no ssh answer from $HOST: check the address in nodes.conf, the network and that sshd runs there";;
+        esac; fi
+      fi
+      dests+=("$n=$USER@$HOST")
+      if [ "$sshs" = ok ] || [ "$sshs" = local ]; then
+        srcs+=("$n")
+        declare -A D=(); local k v
+        while IFS= read -r line; do k=${line%%=*}; [ "$k" != "$line" ] && D[$k]=${line#*=}; done < <(nssh "bash -s" <<<"$DOCTOR_SCRIPT" 2>/dev/null)
+        mus=${D[m]:-?}; sudo=${D[s]:-?}; flk=${D[f]:-?}; py=${D[p]:-?}
+        [ $SELF = 1 ] && mus=yes
+        ci=$(claim_info); [ -n "$ci" ] && { read -r a b c d <<<"$ci"; claim="$a:$b"; }
+        # how long it has been on, why (our wake log), and whether it will turn itself off
+        if [[ ${D[boot]:-} =~ ^[0-9]+$ ]] && [[ ${D[now]:-} =~ ^[0-9]+$ ]]; then upsecs=$((D[now]-D[boot])); upfor=$(fmt_dur $upsecs); fi
+        IFS=$'\t' read -r wep wby wwhy <<<"${D[wake]:-}"
+        if [[ ${wep:-} =~ ^[0-9]+$ ]] && [[ ${D[boot]:-} =~ ^[0-9]+$ ]] && [ "$wep" -ge $((D[boot]-5)) ]; then
+          because="woken by $wby at $(fmt_time "$wep") for: ${wwhy:-?}"; wokenby=$wby; wokenfor=$wwhy; wokenat=$wep
+        else because="not woken by Muster (switched on by hand, or by another tool)"; fi
+        if [ "$POWEROFF" -gt 0 ] && [ "$WOL" != no ]; then
+          if [ "${D[xidle]:-}" = missing ]; then autooff="NEEDS-TOOL"; bad=1; fix="this machine has a desktop session and cannot tell whether anyone is using it without xprintidle, so it would never power off: sudo apt install xprintidle"
+          elif [ "${D[timer]:-none}" = enabled ] && [ "${D[rule]:-no}" = yes ]; then autooff="${POWEROFF}m"
+          else autooff="NO-TIMER"; bad=1; fix="nodes.conf says poweroff=$POWEROFF but the auto-off timer is not installed there (timer: ${D[timer]:-none}, sudo rule: ${D[rule]:-no}): on that machine, in ~/muster: sudo ./install/install-reap.sh --apply"; fi
+          lastreap=${D[lastreap]:-}
+        else autooff="-"; fi
+        if [ "$mus" = no ]; then bad=1; fix="Muster is not installed there: muster sync --code"
+        elif [ "$flk" = no ]; then bad=1; fix="flock is missing there (claims need it): install util-linux"
+        elif [ "$prof" = no ] && [ -z "$fix" ]; then fix="never profiled: muster profile $n"; fi
+        aotxt=$autooff; [ "$autooff" = - ] && aotxt="no (no poweroff= in nodes.conf)"
+        lrtxt=""; [ -n "$lastreap" ] && lrtxt="; timer last said: $lastreap"
+        whyon+=("$(printf '%-*s on for %s; %s; auto-off: %s%s' "$NW" "$n" "${upfor:-?}" "$because" "$aotxt" "$lrtxt")")
+      fi
+    fi
+    [ $JSON -eq 1 ] || printf '%-*s %-4s %-12s %-8s %-8s %-8s %-8s %-9s %s\n' "$NW" "$n" "$up" "$sshs" "$mus" "$sudo" "$prof" "${upfor:--}" "$autooff" "$claim"
+    [ -n "$fix" ] && fixes+=("$n: $fix")
+    items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"up\":$([ $up = yes ] && echo true || echo false),\"login\":$(js "$sshs"),\"muster\":$(js "$mus"),\"sudo\":$(js "$sudo"),\"flock\":$(js "$flk"),\"python3\":$(js "$py"),\"profiled\":$([ $prof = yes ] && echo true || echo false),\"claim\":$([ "$claim" = - ] && echo null || js "$claim"),\"up_s\":$(num "$upsecs"),\"woken_by\":$([ -n "$wokenby" ] && js "$wokenby" || echo null),\"woken_for\":$([ -n "$wokenfor" ] && js "$wokenfor" || echo null),\"woken_at\":$(num "$wokenat"),\"auto_off\":$(js "$autooff"),\"last_reap\":$([ -n "$lastreap" ] && js "$lastreap" || echo null),\"fix\":$(js "$fix")}")
+  done
+  # logins between the machines: each one we can reach tries every other one that is on (one connection per machine)
+  for src in "${srcs[@]}"; do
+    targets=""; for dst in "${dests[@]}"; do [ "${dst%%=*}" = "$src" ] || targets+=" $dst"; done
+    [ -n "$targets" ] || continue
+    node_get "$src"; [ $SELF = 1 ] && continue   # from here: that is the login column above
+    while read -r dst res; do
+      [ -n "$dst" ] || continue
+      between+=("{\"from\":$(js "$src"),\"to\":$(js "$dst"),\"ok\":$([ "$res" = ok ] && echo true || echo false)}")
+      if [ "$res" = ok ]; then mesh_ok=$((mesh_ok+1))
+      else bad=1; mesh_bad+=("$src -> $dst")
+        fixes+=("$src: cannot log in to $dst with its key: muster keys --apply   (run it on a machine that reaches both)"); fi
+    done < <(nssh "for t in$targets; do if ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new \${t#*=} true </dev/null >/dev/null 2>&1; then echo \${t%%=*} ok; else echo \${t%%=*} FAIL; fi; done" 2>/dev/null)
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"self":%s,"nodes":[%s],"between":[%s]}\n' "$([ $bad -eq 0 ] && echo true || echo false)" "$([ -n "$me" ] && js "$me" || echo null)" "${items[*]:-}" "${between[*]:-}"
+  else
+    if [ ${#mesh_bad[@]} -gt 0 ]; then echo; echo "Logins between machines: $mesh_ok work, ${#mesh_bad[@]} do not:"; printf '  %s\n' "${mesh_bad[@]}"
+    elif [ $mesh_ok -gt 0 ]; then echo; echo "Logins between machines: all $mesh_ok work."; fi
+    if [ ${#whyon[@]} -gt 0 ]; then echo; echo "Why they are on:"; printf '  %s\n' "${whyon[@]}"; fi
+    if [ ${#fixes[@]} -gt 0 ]; then echo; echo "To fix:"; printf '  %s\n' "${fixes[@]}"; fi
+    [ $bad -eq 0 ] && [ ${#fixes[@]} -eq 0 ] && { echo; echo "Nothing to fix."; }
+  fi
+  return $bad
+}
+
+# ---- authorize: let another machine's ssh key log in to the nodes (for a caller such as a Windows PC that is not a
+# node, or a new machine). `keys` only makes the nodes trust each other. Needs a way in already: for each node that
+# does not accept this machine's key yet, another node that does is used to add it there. If no node can be reached by
+# key at all, the first one needs `ssh-copy-id` once, by hand (a password). Preview unless --apply.
+#   muster authorize [KEYFILE|KEYTEXT] [--only a,b] [--apply]   (default key: ~/.ssh/id_ed25519.pub)
+HOP=""; HOPHOST=""; HOPUSER=""; tHOST=""; tUSER=""
+on_target(){ # on_target <command>: run it on the node in tUSER@tHOST, directly (nssh) or through the node HOP that can log in to it
+  if [ -z "$HOP" ]; then nssh "$1"; else
+    local e; e=$(printf '%s' "$1" | base64 | tr -d '\n')
+    $SSH "$HOPUSER@$HOPHOST" "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new $tUSER@$tHOST 'echo $e | base64 -d | bash'"
+  fi
+}
+cmd_authorize(){
+  local apply=0 only="" keytext="" line type b64 cmt AK n h res rc=0 items=() names=() hops=() mine=0 tested direct
+  while [ $# -gt 0 ]; do case $1 in
+    --apply) apply=1;; --only) only=${2:-}; shift;; --*) die "authorize: unknown option $1";; *) keytext+="${keytext:+ }$1";; esac; shift; done
+  [ -n "$keytext" ] || keytext="$HOME/.ssh/id_ed25519.pub"
+  if [ -f "$keytext" ]; then line=$(head -1 "$keytext"); else line=$keytext; fi; line=${line//$'\r'/}
+  [[ $line =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com)\ ([A-Za-z0-9+/=]+)(\ (.*))?$ ]] \
+    || die "authorize: that is not an ssh public key (give a .pub file, or the key text in quotes)"
+  type=${BASH_REMATCH[1]}; b64=${BASH_REMATCH[3]}; cmt=$(safe "${BASH_REMATCH[5]:-caller}" 40); AK="$type $b64 muster:$cmt"
+  cat "$HOME"/.ssh/*.pub 2>/dev/null | grep -qF "$b64" && mine=1     # only then can we test the login with it from here
+  if [ -n "$only" ]; then IFS=, read -ra names <<<"$only"; else mapfile -t names < <(all_nodes); fi
+  for n in "${names[@]}"; do
+    node_get "$n"; tHOST=$HOST; tUSER=$USER; HOP=""; res=""; direct=0; tested=""
+    if [ $DOWN = 1 ]; then res=out-of-service; rc=1
+    elif ! is_up; then res=off; rc=1
+    else
+      if [ $SELF = 1 ] || nssh true 2>/dev/null; then direct=1
+      else   # this machine cannot log in: find a node that can, and that can log in to this one
+        for h in "${names[@]}" $(all_nodes); do
+          [ "$h" = "$n" ] && continue; node_get "$h"; [ $SELF = 1 ] && continue
+          is_up && nssh true 2>/dev/null || continue
+          if nssh "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new $tUSER@$tHOST true" >/dev/null 2>&1; then HOP=$h; HOPHOST=$HOST; HOPUSER=$USER; break; fi
+        done
+        node_get "$n"
+      fi
+      if [ $direct -eq 0 ] && [ -z "$HOP" ]; then res=no-route; rc=1
+      elif on_target "grep -qsF '$b64' ~/.ssh/authorized_keys"; then res=already
+      elif [ $apply -eq 0 ]; then res=would-add; rc=1
+      elif on_target "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo '$AK' >> ~/.ssh/authorized_keys"; then res=added
+      else res=failed; rc=1; fi
+      tested=""
+      if [ "$res" = added ] || [ "$res" = already ]; then
+        if [ $SELF = 1 ]; then tested="(this machine)"
+        elif [ $mine -eq 1 ]; then $SSH "$tUSER@$tHOST" true >/dev/null 2>&1 && tested="login from here works" || { tested="but this machine still cannot log in"; rc=1; }
+        else tested="login with that key not tested here"; fi
+      fi
+    fi
+    if [ $JSON -eq 0 ]; then
+      case $res in
+        no-route) echo "$n: no machine here can log in to it with a key. Once, by hand: ssh-copy-id $tUSER@$tHOST   (needs its password)";;
+        would-add) echo "$n: would add the key${HOP:+ (through $HOP)}   [run with --apply]";;
+        *) echo "$n: $res${HOP:+ (through $HOP)}${tested:+ - $tested}";;
+      esac
+    fi
+    items+=("{\"name\":$(js "$n"),\"result\":$(js "$res"),\"via\":$(js "$HOP")}")
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}"; fi
+  return $rc
+}
+
+if [ $BOOT -eq 1 ]; then cmd_init; [ -r "$CONF" ] || exit 2; fi   # first run on a machine with no list: ask for it, then carry on
+sub=${1:-}; shift || true
+case $sub in
+  init) cmd_init "$@";;
+  wakes) cmd_wakes "$@";;
+  notes) cmd_notes "$@";;
+  flag) cmd_flag "$@";;
+  unflag) cmd_unflag "$@";;
+  flags) cmd_flags "$@";;
+  doctor) cmd_doctor "$@";;
+  authorize) cmd_authorize "$@";;
+  list) cmd_list "$@";;
+  whoami) cmd_whoami;;
+  wake) [ $# -gt 0 ] || die "wake: no nodes given"; cmd_wake "$@";;
+  status) cmd_status "$@";;
+  keys) cmd_keys "$@";;
+  profile) cmd_profile "$@";;
+  poweroff) [ $# -gt 0 ] || die "poweroff: no nodes given"; cmd_poweroff "$@";;
+  sync) cmd_sync "$@";;
+  update) cmd_update "$@";;
+  reap) cmd_reap "$@";;
+  wol-ok) cmd_wolok "$@";;
+  acquire) cmd_acquire "$@";;
+  claim) cmd_claim "$@";;
+  release) cmd_release "$@";;
+  renew) cmd_renew "$@";;
+  run) cmd_run "$@";;
+  *) usage; exit 2;;
+esac

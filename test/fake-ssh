@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Stand-in for ssh in tests: ignores options, runs the command on this machine.
+# With MUSTER_TEST_DIR set it also pretends to be many machines: each host gets its own claim/lock files under
+# $MUSTER_TEST_DIR/nodes/<host>/, and a host with a file $MUSTER_TEST_DIR/off/<host> is "powered off" (ssh fails).
+while [ $# -gt 0 ]; do case $1 in -o) shift 2;; -*) shift;; *) break;; esac; done
+target=$1; host=${target#*@}; shift
+cmd="$*"
+if [ -n "${MUSTER_TEST_DIR:-}" ]; then
+  [ -e "$MUSTER_TEST_DIR/off/$host" ] && exit 255
+  d="$MUSTER_TEST_DIR/nodes/$host"; mkdir -p "$d"; cmd=${cmd//\/tmp\/muster./$d/muster.}; [ -n "${MUSTER_TEST_HOMES:-}" ] || { cmd=${cmd//\~\/.muster/$d/dotmuster}; cmd=${cmd//\~\/.ssh/$d/dotssh}; }
+  # a host with a file $MUSTER_TEST_DIR/deny/<host> refuses the key in $MUSTER_TEST_KEY (a .pub file) until that key's
+  # text is in its $d/home/.ssh/authorized_keys. Only for calls made from "this machine"; a call made from inside another
+  # pretend machine (MUSTER_TEST_FROM set) always gets in, like a node with its own working key.
+  if [ -e "$MUSTER_TEST_DIR/deny/$host" ] && [ -z "${MUSTER_TEST_FROM:-}" ]; then
+    k=$(cut -d' ' -f2 "${MUSTER_TEST_KEY:-/dev/null}" 2>/dev/null)
+    { [ -n "$k" ] && grep -qsF "$k" "$d/home/.ssh/authorized_keys" 2>/dev/null; } || { echo "$target: Permission denied (publickey,password)." >&2; exit 255; }
+  fi
+  # a file $MUSTER_TEST_DIR/nomesh/<from>_<to> makes the login from one pretend machine to another fail
+  [ -z "${MUSTER_TEST_FROM:-}" ] || [ ! -e "$MUSTER_TEST_DIR/nomesh/${MUSTER_TEST_FROM}_$host" ] || exit 255
+  # MUSTER_TEST_HOMES=1: each pretend machine also gets its own home folder, so "~" is different on each
+  if [ -n "${MUSTER_TEST_HOMES:-}" ]; then mkdir -p "$d/home"; export HOME="$d/home"; fi
+  export MUSTER_TEST_FROM=$host
+fi
+[ -n "$cmd" ] && exec bash -c "$cmd"
+exit 0

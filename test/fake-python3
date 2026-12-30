@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Test stand-in for python3 as used by muster's magic(): "sends" the wake packet by switching the host on.
+# usage as called: python3 - <mac> <host>   (script on stdin)
+# anything but the wake call (python3 - <mac> <host>), e.g. `python3 -c ...` inside the profile script, runs the real python3 and must not eat stdin
+if [ "${1:-}" != "-" ]; then for p in /usr/bin/python3 /usr/local/bin/python3; do [ -x "$p" ] && exec "$p" "$@"; done; exit 0; fi
+host=${@: -1}; cat >/dev/null
+# MUSTER_TEST_DROP_FIRST=1: the first packet to each host is "lost" (as happened on real hardware)
+if [ -n "${MUSTER_TEST_DROP_FIRST:-}" ] && [ ! -e "$MUSTER_TEST_DIR/sent-$host" ]; then touch "$MUSTER_TEST_DIR/sent-$host"; echo "127.255.255.255"; exit 0; fi
+[ -n "${MUSTER_TEST_NEVER_WAKE:-}" ] && { echo "127.255.255.255"; exit 0; }
+rm -f "$MUSTER_TEST_DIR/off/$host"; echo "127.255.255.255"

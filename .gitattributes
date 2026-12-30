@@ -1,0 +1,10 @@
+# scripts that run on Linux must keep Unix line endings even when checked out or downloaded on Windows
+muster text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+test/fake-* text eol=lf
+*.cmd text eol=crlf
+*.sudoers text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.example text eol=lf

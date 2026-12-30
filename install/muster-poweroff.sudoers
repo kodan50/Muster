@@ -1,0 +1,2 @@
+# Lets @USER@ power this machine off, and nothing else, without a password (used by `muster reap --apply`).
+@USER@ ALL=(root) NOPASSWD: @SYSTEMCTL@ poweroff

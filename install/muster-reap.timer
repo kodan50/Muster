@@ -1,0 +1,11 @@
+[Unit]
+Description=Muster: check every 5 minutes whether this machine can power off
+
+[Timer]
+# first check 10 minutes after boot, then every 5 minutes; reap itself enforces the idle time (poweroff=<min> in nodes.conf)
+OnBootSec=10min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

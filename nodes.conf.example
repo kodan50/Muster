@@ -1,0 +1,11 @@
+# name   mac                 host(ip/dns)   ssh-user   [options]
+# Options (optional, after the four fixed columns):
+#   prio=<number>      higher is picked first by `muster acquire` (default 0). Put machines you can wake, or that nobody
+#                      uses, high; workstations people sit at low.
+#   wol=yes|no         no = never try to wake it (default yes)
+#   poweroff=<min>     this machine powers itself off after that many idle minutes (see `muster reap`); 0/absent = never
+#   down               out of service: Muster ignores the machine completely (not listed, woken, claimed, used or powered
+#                      off) until the word is removed. Keep the line so its name, address and notes are not lost.
+# Every machine that runs muster, including the one you start from, should be listed and carry the same file (`muster sync`).
+node1    aa:bb:cc:dd:ee:01   node1.lan      user     prio=10 wol=yes poweroff=30
+node2    aa:bb:cc:dd:ee:02   node2.lan      user     prio=1  wol=no
