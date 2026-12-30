@@ -601,7 +601,8 @@ cmd_update(){
     if cmp -s "$cluster/nodes.conf" "$CONF"; then echo "cluster: same as GitHub"
     elif [ "$t" -gt "$(stat -c %Y "$CONF")" ]; then cp -p "$CONF" "$CONF.bak"; cp "$cluster/nodes.conf" "$CONF"; touch -d "@$t" "$CONF"; echo "cluster: updated from GitHub"
     else echo "cluster: the list here is newer than GitHub's: kept (commit it to the cluster repository if it is right)" >&2; fi
-  else echo "cluster: no GitHub access from this machine: passing on what is here" >&2; fi
+  elif [ -z "$cluster" ]; then echo "cluster: no list to fetch is set up on this machine (see muster init): passing on what is here" >&2
+  else echo "cluster: could not get the list from $cluster: passing on what is here" >&2; fi
   # 3. remember where things came from, for machines that only get a copy
   if [ -e "$DIR/.git" ]; then
     { echo "repo=$(git -C "$DIR" remote get-url origin 2>/dev/null)"

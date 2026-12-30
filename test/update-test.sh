@@ -55,6 +55,9 @@ check "a bad branch name is refused" '[ $rc -eq 2 ]'
 rm -rf "$T/code.git" "$T/cluster.git" "$HOME/.cache"
 out=$("$T/copy/muster" update 2>&1)
 check "without GitHub it passes on what it has" 'grep -q "passing on" <<<"$out" && grep -q "^a: " <<<"$out"'
+mkdir "$T/bare"; cp -r "$T/copy/." "$T/bare/"; sed -i '/^cluster=/d' "$T/bare/muster.source"
+out=$("$T/bare/muster" update --no-wake 2>&1)
+check "with no list set up it says that, not that GitHub failed" 'grep -q "no list to fetch is set up" <<<"$out"'
 # a second checkout on this machine that cannot pull is reported
 git init -q "$HOME/muster"
 out=$("$T/w/Muster/muster" update 2>&1)
