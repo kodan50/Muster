@@ -607,6 +607,7 @@ cmd_update(){
     { echo "repo=$(git -C "$DIR" remote get-url origin 2>/dev/null)"
       branch=$(git -C "$DIR" branch --show-current 2>/dev/null); [ -z "$branch" ] || echo "branch=$branch"
       [ -n "$cluster" ] && [ -e "$cluster/.git" ] && echo "cluster=$(git -C "$cluster" remote get-url origin 2>/dev/null)"; } > "$DIR/muster.source"
+    d=$DIR bash -c "$VERSION_SH" > "$DIR/muster.version"   # a Windows PC copies it from its gateway with the code
     # a working checkout here leaves this machine's installed copy behind: bring it along
     other="$HOME/muster"
     if [ -d "$other" ] && [ ! "$other" -ef "$DIR" ]; then

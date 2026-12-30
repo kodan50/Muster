@@ -19,6 +19,7 @@ cp "$T/w/muster-cluster-t/nodes.conf" "$T/w/Muster/nodes.conf"; touch -d '-1 day
 touch "$T/off/127.0.0.3"; A="$T/nodes/127.0.0.2/muster.cfg"
 out=$("$T/w/Muster/muster" update --no-wake 2>&1)
 check "a machine that is on gets the code" '[ -x "$A/muster" ] && [ -s "$A/muster.version" ] && grep -q "^cluster=" "$A/muster.source"'
+check "the checkout has a muster.version for a Windows PC to copy, and stays clean" '[ "$(cut -d" " -f1 "$T/w/Muster/muster.version")" = "$(cut -d" " -f1 "$A/muster.version")" ] && [ -z "$(git -C "$T/w/Muster" status --porcelain -- muster.version)" ]'
 check "...including the app hook and the how-to" '[ -f "$A/app/muster_hook.py" ] && [ -f "$A/ADDING_MUSTER.md" ]'
 check "--no-wake leaves the one that is off and lists it" 'grep -q "not updated: b" <<<"$out" && [ -e "$T/off/127.0.0.3" ]'
 # waking: b opts in to idle power-off, so it is put back to sleep
