@@ -16,10 +16,10 @@ Wake shut-down servers, check whether they are free, and claim them for jobs tha
 Read the warning above first. Paste this into a terminal on Linux (needs `git`; Muster itself needs `ssh`, `flock` and `python3`):
 
 ```bash
-(set -e; d=~/muster; u=https://github.com/kodan50/muster; if [ -d $d/.git ]; then git -C $d pull --ff-only; elif [ ! -e $d ]; then git clone $u $d; else t=$(mktemp -d); git clone -q $u $t; cp -r $t/muster $t/muster_client.py $t/install $t/app $t/ADDING_MUSTER.md $d/; git -C $t log -1 --format=%ct -- muster muster_client.py install app ADDING_MUSTER.md > $d/muster.version; rm -rf $t; fi; $d/muster help | head -3; echo "Muster installed in $d")
+(set -e; d=~/muster; u=https://github.com/kodan50/muster; if [ -d $d/.git ]; then git -C $d pull --ff-only; elif [ ! -e $d ]; then git clone $u $d; else t=$(mktemp -d); git clone -q $u $t; cp -r $t/muster $t/muster_client.py $t/install $t/app $t/ADDING_MUSTER.md $d/; git -C $t log -1 --format=%ct -- muster muster_client.py install app ADDING_MUSTER.md > $d/muster.version; rm -rf $t; fi; mkdir -p ~/.local/bin; ln -sfn $d/muster ~/.local/bin/muster; case :$PATH: in *:$HOME/.local/bin:*) ;; *) echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc; echo "PATH updated: open a new terminal to use 'muster'";; esac; echo "Muster installed in $d"; ~/.local/bin/muster doctor || true)
 ```
 
-It installs to `~/muster`, or updates what is there and keeps your `nodes.conf`. In a copy that is not a git checkout, your edits to the program files are overwritten. It changes this machine only: `~/muster/muster update` passes the new code to the cluster.
+It installs to `~/muster`, or updates what is there and keeps your `nodes.conf`. It links `muster` into `~/.local/bin` (adding that to your PATH in `~/.bashrc` if needed), then runs `muster doctor` to check the setup. In a copy that is not a git checkout, your edits to the program files are overwritten. It changes this machine only: `~/muster/muster update` passes the new code to the cluster.
 
 ## Commands
 | cmd | does |
