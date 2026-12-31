@@ -140,6 +140,15 @@ node1          live   24 thr   32 GB  Intel Xeon E3-1270   gpu: Quadro P4000 (8 
 `live` was measured just now; `cached` is what was last seen of a machine that is off. `--gpu N` in `muster flag`
 counts the cards in the order listed here, starting at 0.
 
+All machines side by side (`saved` = last known profile; chips that only drive a screen are left out):
+
+```
+$ muster profile --table
+MACHINE  STATE  CPU              THREADS  RAM FREE/TOTAL GB  DISK FREE GB  PRIO  AUTO-OFF  GPU
+node1    on     Xeon E3-1270     24       28.5/31.2          410           10    30m       Quadro P4000 8 GB
+node2    saved  Xeon E3-1220 v5  4        30.3/31.3          417           0     -         none
+```
+
 ## Power
 
 ```

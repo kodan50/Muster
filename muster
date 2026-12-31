@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # muster - wake nodes, check availability, claim them for multi-server jobs.
-# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
+# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [--table] [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
 # Add --json to wake, status, claim, release, list for machine-readable output (one JSON object on stdout).
 # Exit codes: 0 ok | 1 not available (claimed, or release refused) | 2 usage or config error | 4 node unreachable / wake timeout
 set -u
@@ -446,11 +446,46 @@ profile_json(){ # uses PROF, PROF_LIVE, NAME, HOST
     "$(js "${PROF[cpu]:-}")" "$(num "${PROF[threads]:-}")" "$rg" "$(num "${PROF[ram_mb]:-}")" "$(num "${PROF[ram_free_mb]:-}")" "$(num "${PROF[disk_free_gb]:-}")" \
     "$(js "${PROF[os]:-}")" "$(js "${PROF[kernel]:-}")" "$(js "${PROF[python]:-}")" "$gl" "$([ -n "${PROF[cuda]:-}" ] && js "${PROF[cuda]}" || echo null)" "$fl" "$(num "${PROF[net_mbps]:-}")" "$tl" "$PRIO" "$(js "$WOL")" "$POWEROFF"
 }
+# profile --table: short names, aligned columns. short_gpu drops chips that only drive a screen (prints nothing for them).
+short_cpu(){ sed -E 's/\((R|TM|tm)\)//g; s/ *@.*$//; s/ [A-Za-z0-9]+-Core Processor//; s/ CPU( |$)/\1/; s/^(Intel|AMD) +//; s/  +/ /g' <<<"$1"; }
+short_gpu(){ # <name> <memory MB or empty>
+  [ -z "$2" ] && [[ $1 =~ Matrox|ES1000|ASPEED|Integrated|HD\ Graphics ]] && return 0
+  local n=${1//\[AMD\/ATI\]/}
+  n=$(sed -E 's/ *\(rev [0-9a-f]+\)//; s/^.*\[([^]]+)\][^][]*$/\1/; s/^(NVIDIA|Intel Corporation|Advanced Micro Devices, Inc\.) +//; s|^([^/]+/[^/]+)/.*$|\1/...|' <<<"$n")
+  printf '%s%s' "$n" "${2:+ $(awk -v m="$2" 'BEGIN{printf "%.0f", m/1024}') GB}"
+}
+gpu_mark(){ # <index>: how the flags in FLAGLINES mark that GPU
+  local l id ep gpu jobs by reason some=""
+  flag_hits "$1" "" && { printf ' [FLAGGED]'; return; }
+  for l in "${FLAGLINES[@]:-}"; do [ -n "$l" ] || continue
+    IFS='|' read -r id ep gpu jobs by reason <<<"$l"
+    [ "$gpu" = "-" ] || [ "$gpu" = "$1" ] || continue
+    some+="${some:+,}$jobs"; done
+  [ -z "$some" ] || printf ' [FLAGGED: %s]' "$some"
+}
+gb(){ [[ ${1:-} =~ ^[0-9]+$ ]] && awk -v m="$1" 'BEGIN{printf "%.1f", m/1024}' || printf '?'; }
+profile_row(){ # uses PROF, PROF_LIVE, NAME, PRIO, WOL, POWEROFF: one tab-separated line
+  local g i=0 s gl="" off="-" list
+  flags_of_prof
+  IFS=';' read -ra list <<<"${PROF[gpus]:-}"
+  for g in "${list[@]}"; do gpu_fields "$g"; s=$(short_gpu "$G_NAME" "$G_MEM"); [ -z "$s" ] || gl+="${gl:+, }$s$(gpu_mark "$i")"; i=$((i+1)); done
+  [ "$POWEROFF" -gt 0 ] && [ "$WOL" != no ] && off="${POWEROFF}m"
+  [ ${#FLAGLINES[@]} -eq 0 ] || gl="${gl:-none}  (${#FLAGLINES[@]} fault flag(s))"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$NAME" "$([ $PROF_LIVE = 1 ] && echo on || echo saved)" "$(short_cpu "${PROF[cpu]:-?}")" "${PROF[threads]:-?}" "$(gb "${PROF[ram_free_mb]:-}")/$(gb "${PROF[ram_mb]:-}")" "${PROF[disk_free_gb]:-?}" "$PRIO" "$off" "${gl:-none}"
+}
+print_table(){ # tab-separated lines on stdin, the first one the headings
+  awk -F'\t' '{ for (i=1;i<=NF;i++) { c[NR,i]=$i; if (length($i)>w[i]) w[i]=length($i) } n[NR]=NF }
+    END { for (r=1;r<=NR;r++) { l=""; for (i=1;i<=n[r];i++) l = l (i<n[r] ? sprintf("%-*s  ", w[i], c[r,i]) : c[r,i]); print l } }'
+}
 cmd_profile(){
-  local n items=(); names_or_all "$@"
+  local n items=() table=0 rows=() a args=()
+  for a in "$@"; do if [ "$a" = --table ]; then table=1; else args+=("$a"); fi; done
+  [ $JSON -eq 0 ] || table=0
+  names_or_all "${args[@]}"
   for n in "${NAMES[@]}"; do
     if node_profile "$n"; then
       if [ $JSON -eq 1 ]; then items+=("$(profile_json)")
+      elif [ $table -eq 1 ]; then rows+=("$(profile_row)")
       else
         local rg; rg=$(awk -v m="${PROF[ram_mb]:-0}" 'BEGIN{printf "%.0f", m/1024}')
         local gt="" g i=0 fc; flags_of_prof; local IFS=';'; for g in ${PROF[gpus]:-}; do gpu_fields "$g"; gt+="${gt:+; }$G_NAME${G_MEM:+ ($(awk -v m="$G_MEM" 'BEGIN{printf "%.0f", m/1024}') GB)}$(flag_hits "$i" "" && echo ' [FLAGGED]')"; i=$((i+1)); done; unset IFS
@@ -458,9 +493,12 @@ cmd_profile(){
         printf '%-*s %-6s %2s thr %4s GB  %-34s gpu: %s%s\n' "$NW" "$n" "$([ $PROF_LIVE = 1 ] && echo live || echo cached)" "${PROF[threads]:-?}" "$rg" "${PROF[cpu]:-?}" "${gt:-none}" "$([ "$fc" -gt 0 ] && echo "  ($fc fault flag(s): muster flags $n)")"
       fi
     else
-      [ $JSON -eq 1 ] && items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"online\":false,\"cached\":false,\"seen\":null}") || printf '%-*s unknown (off, never profiled)\n' "$NW" "$n"
+      if [ $JSON -eq 1 ]; then items+=("{\"name\":$(js "$n"),\"host\":$(js "$HOST"),\"online\":false,\"cached\":false,\"seen\":null}")
+      elif [ $table -eq 1 ]; then rows+=("$n"$'\t'"never profiled")
+      else printf '%-*s unknown (off, never profiled)\n' "$NW" "$n"; fi
     fi
   done
+  [ $table -eq 0 ] || printf '%s\n' $'MACHINE\tSTATE\tCPU\tTHREADS\tRAM FREE/TOTAL GB\tDISK FREE GB\tPRIO\tAUTO-OFF\tGPU' "${rows[@]}" | print_table
   if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":true,"nodes":[%s]}\n' "${items[*]:-}"; fi
 }
 

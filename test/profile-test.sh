@@ -30,6 +30,10 @@ rm -f "$T/state/profiles/b.kv"; touch "$T/off/127.0.0.3"
 "$M" profile b --json | jq_ "(d['nodes'][0]['cached'], d['nodes'][0]['seen'])" | grep -q "(False, None)"; ok "off and never profiled: no specs, not pretended" $?
 rm -f "$T/off/"*
 "$M" profile | grep -q "thr"; ok "text output lists the machines" $?
+"$M" profile --table | head -1 | grep -q "^MACHINE .*RAM FREE/TOTAL GB.*GPU$"; ok "--table prints headings" $?
+[ "$("$M" profile --table | wc -l)" -eq 4 ]; ok "--table has one row per machine" $?
+[ "$("$M" profile a --table | wc -l)" -eq 2 ]; ok "--table takes machine names" $?
+"$M" profile a --table --json | jq_ "d['ok']" | grep -q True; ok "--json wins over --table" $?
 
 # filters
 "$M" acquire -n 1 --only a,b --min-threads $((THR+1)) --min-ram-gb 1 --min 0 -j t --json | jq_ "d['workers']" | grep -q '^\[\]$'; ok "--min-threads above what any machine has: none chosen" $?
