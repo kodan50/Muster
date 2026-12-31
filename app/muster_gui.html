@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Muster</title>
+<style>
+:root { color-scheme: light dark; --line: #8885; --soft: #8881; }
+body { font: 15px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 1100px; padding: 16px; }
+h1 { margin: 0 0 4px; } h2 { font-size: 16px; margin: 22px 0 8px; }
+#cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.card { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: var(--soft); }
+.card h3 { margin: 0; display: flex; justify-content: space-between; font-size: 17px; }
+.state { font-size: 12px; border: 1px solid var(--line); border-radius: 99px; padding: 1px 9px; }
+.idle { background: #2a92; } .claimed { background: #27d3; } .busy, .up-no-ssh { background: #d903; }
+.card p { margin: 4px 0; } .dim { opacity: .7; font-size: 13px; } .flag { color: #d33; font-size: 13px; }
+button, input { font: inherit; padding: 4px 10px; } button { cursor: pointer; margin: 6px 4px 0 0; }
+button:disabled { cursor: default; }
+label { display: inline-block; margin: 0 12px 6px 0; } input[type=number] { width: 6em; }
+#log { border-top: 1px solid var(--line); margin-top: 22px; font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+table { border-collapse: collapse; font-size: 13px; } td, th { border: 1px solid var(--line); padding: 3px 8px; text-align: left; }
+</style>
+<h1>Muster</h1>
+<div class="dim" id="when">connecting...</div>
+<button id="refresh">Refresh</button><button id="checkup">Check-up</button>
+<div id="doctor"></div>
+<h2>Machines</h2>
+<div id="cards"></div>
+<h2>Claims</h2>
+<label>Job name <input id="job" value="gui" maxlength="40"></label>
+<label>Hours <input id="hours" type="number" value="24" min="1" max="720"></label>
+<h2>Get me machines</h2>
+<label>How many <input id="n" type="number" value="1" min="1" max="64"></label>
+<label>Min threads <input id="min_threads" type="number" min="1"></label>
+<label>Min RAM GB <input id="min_ram_gb" type="number" min="1"></label>
+<label><input id="need_gpu" type="checkbox"> Needs a GPU</label>
+<label><input id="with_self" type="checkbox"> Claim this PC too</label>
+<button id="acquire">Acquire</button>
+<div id="log"></div>
+<script>
+"use strict";
+// Everything from the machines (job names, flag reasons...) goes in through textContent, never as HTML.
+const $ = id => document.getElementById(id);
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+let token = sessionStorage.getItem("token"), states = [], profiles = {}, loading = false;
+const busy = new Set();
+
+async function post(path, body, headers) {
+  const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", ...headers}, body: JSON.stringify(body || {})});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error);
+  return j;
+}
+const api = async (action, body) => (await post("/api/" + action, body, {"X-Muster-Token": token})).result;
+const log = text => $("log").prepend(el("div", new Date().toLocaleTimeString() + "  " + text));
+
+async function act(what, names, fn) {
+  names.forEach(n => busy.add(n)); draw(); log(what + "...");
+  try { log(what + ": " + await fn()); }
+  catch (e) { log(what + " failed: " + e.message); }
+  names.forEach(n => busy.delete(n)); await load();
+}
+const results = list => list.map(x => x.name + " " + x.result).join(", ");
+const claimArgs = names => ({names, job: $("job").value, hours: $("hours").value});
+
+function draw() {
+  $("cards").replaceChildren(...states.map(s => {
+    const p = profiles[s.name] || {}, card = el("div", null, "card"), head = el("h3", s.name + (s.self ? " (this PC)" : ""));
+    head.append(el("span", s.state, "state " + s.state)); card.append(head);
+    if (p.cpu) card.append(el("p", p.cpu), el("p", `${p.threads} threads, ${p.ram_gb} GB RAM, ${p.disk_free_gb} GB disk free` + (p.cached ? " (saved)" : ""), "dim"));
+    for (const g of p.gpus || []) if (g.mem_mb) card.append(el("p", `${g.name} (${Math.round(g.mem_mb / 1024)} GB)`, "dim"));
+    if (s.load != null) card.append(el("p", "load " + s.load, "dim"));
+    if (s.claim) card.append(el("p", `claimed by ${s.claim.owner} for ${s.claim.job}, ${Math.round(s.claim.age_s / 60)} min ago`));
+    if (s.poweroff_min > 0 && s.wol !== "no") card.append(el("p", `powers off after ${s.poweroff_min} idle min (if its timer is installed)`, "dim"));
+    for (const f of p.flags || []) card.append(el("p", `FLAG ${f.gpu == null ? "machine" : "GPU " + f.gpu}: ${f.reason}`, "flag"));
+    const button = (label, show, run) => {
+      if (!show) return;
+      const b = el("button", label); b.disabled = busy.has(s.name); b.onclick = run; card.append(b);
+    };
+    const n = [s.name], off = s.state === "off", up = !off && s.state !== "out-of-service";
+    button("Wake", off && s.wol !== "no", () => act("wake " + s.name, n, async () => results(await api("wake", {names: n}))));
+    button("Claim", s.state === "idle" || s.state === "busy", () => act("claim " + s.name, n, async () => (await api("claim", claimArgs(n))).join(", ") + " claimed"));
+    button("Release", s.state === "claimed", () => act("release " + s.name, n, async () => {
+      let r = await api("release", {names: n});
+      if (r.some(x => x.result === "claimed-by-other") && confirm(`${s.name} is claimed by someone else (${s.claim.owner}, ${s.claim.job}). Take their claim away?`))
+        r = await api("release", {names: n, force: true});
+      return results(r);
+    }));
+    button("Power off", up && !s.self && s.poweroff_min > 0 && s.wol !== "no", () => {
+      if (confirm(`Power off ${s.name}?`)) act("power off " + s.name, n, async () => results(await api("poweroff", {names: n})));
+    });
+    button("Wake history", up, () => act("wake history " + s.name, n, async () => {
+      const w = await api("wakes", {names: n});
+      return w.length ? w.map(x => `\n  ${new Date(x.at * 1000).toLocaleString()} by ${x.by}: ${x.for}`).join("") : "none recorded";
+    }));
+    return card;
+  }));
+}
+
+async function load(withProfiles) {
+  if (loading) return;
+  loading = true;
+  try {
+    states = await api("status"); draw();
+    if (withProfiles) { profiles = Object.fromEntries((await api("profiles")).map(p => [p.name, p])); draw(); }
+    $("when").textContent = "updated " + new Date().toLocaleTimeString();
+  } catch (e) { $("when").textContent = "not updated: " + e.message; }
+  loading = false;
+}
+
+$("refresh").onclick = () => load(true);
+$("checkup").onclick = () => act("check-up", [], async () => {
+  const d = await api("doctor"), table = el("table"), cols = ["name", "up", "login", "muster", "sudo", "claim", "fix"];
+  for (const row of [null, ...d.nodes]) {
+    const tr = el("tr");
+    for (const c of cols) tr.append(el(row ? "td" : "th", row ? String(row[c] && typeof row[c] === "object" ? row[c].owner : row[c] ?? "-") : c));
+    table.append(tr);
+  }
+  $("doctor").replaceChildren(el("h2", "Check-up"), table);
+  for (const l of d.between || []) if (!l.ok) $("doctor").append(el("p", `${l.from} cannot log in to ${l.to}: run "muster keys --apply" in a terminal, on a machine that reaches both`, "flag"));
+  return d.ok ? "nothing to fix" : "see the table";
+});
+$("acquire").onclick = () => act("acquire", [], async () => {
+  const a = await api("acquire", {...claimArgs([]), n: $("n").value, min_threads: $("min_threads").value, min_ram_gb: $("min_ram_gb").value,
+    need_gpu: $("need_gpu").checked, with_self: $("with_self").checked});
+  return "claimed " + a.claimed.join(", ");
+});
+
+(async () => {
+  const code = location.hash.slice(1);
+  history.replaceState(null, "", "/");
+  try {
+    if (code) { token = (await post("/session", {code})).token; sessionStorage.setItem("token", token); }
+  } catch (e) { $("when").textContent = e.message; return; }
+  await load(true);
+  setInterval(() => { if (!document.hidden && !busy.size) load(); }, 20000);
+})();
+</script>
+</html>

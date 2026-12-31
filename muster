@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # muster - wake nodes, check availability, claim them for multi-server jobs.
-# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [--table] [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
+# Usage: muster init [SOURCE] | gui [--port N] [--no-browser] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [--table] [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
 # Add --json to wake, status, claim, release, list for machine-readable output (one JSON object on stdout).
 # Exit codes: 0 ok | 1 not available (claimed, or release refused) | 2 usage or config error | 4 node unreachable / wake timeout
 set -u
@@ -1325,6 +1325,7 @@ if [ $BOOT -eq 1 ]; then cmd_init; [ -r "$CONF" ] || exit 2; fi   # first run on
 sub=${1:-}; shift || true
 case $sub in
   init) cmd_init "$@";;
+  gui) exec python3 "$DIR/app/muster_gui.py" "$@";;
   wakes) cmd_wakes "$@";;
   notes) cmd_notes "$@";;
   flag) cmd_flag "$@";;
