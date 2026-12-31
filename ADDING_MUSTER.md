@@ -53,6 +53,8 @@ runs `muster whoami` (local, no network), and does nothing at all unless this ma
   `~/.cache/<app>/`), check versions match, and install dependencies in a virtual environment inside it.
 - Test each kind of machine once: run a sample there and compare with the local result. Versions differ between
   machines.
+- `muster tools --apply` installs common programs (ffmpeg) on the machines, but versions differ between
+  distributions: check the version on each worker and leave out one that does not suit.
 - Do not assume `sudo`. If the job needs root, check `sudo -n true` on that worker and leave it out if it fails.
 - Hand out small chunks and let faster machines take more. Put a time limit on every remote step.
 - Clean up what you sent, also after a failure, and only inside your own folder.

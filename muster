@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # muster - wake nodes, check availability, claim them for multi-server jobs.
-# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
+# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
 # Add --json to wake, status, claim, release, list for machine-readable output (one JSON object on stdout).
 # Exit codes: 0 ok | 1 not available (claimed, or release refused) | 2 usage or config error | 4 node unreachable / wake timeout
 set -u
@@ -539,6 +539,45 @@ cmd_keys(){
 
 # wol-ok <node...>: record that Wake-on-LAN is known to work for the node (cmd_wake does this by itself after a real wake)
 cmd_wolok(){ local n; for n in "$@"; do node_get "$n"; nssh 'mkdir -p ~/.muster && date +%s > ~/.muster/wol-verified' && echo "$n: marked as wake-verified"; done; }
+
+# tools: programs that jobs need on the machines that run them (default: ffmpeg; MUSTER_TOOLS or --install changes it).
+#  Preview unless --apply. Only machines that are on, idle and unclaimed are touched (nothing is woken), with the
+#  machine's own package manager through `sudo -n`. The command and the package have the same name.
+cmd_tools(){
+  local apply=0 list="${MUSTER_TOOLS:-ffmpeg}" nodes=() t n miss res rc=0 items=()
+  while [ $# -gt 0 ]; do case $1 in --apply) apply=1; shift;; --install) list=${2:-}; shift 2 || die "--install: which programs?";; -*) die "tools: unknown option $1";; *) nodes+=("$1"); shift;; esac; done
+  list=${list//,/ }
+  for t in $list; do [[ $t =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || die "not a package name: $t"; done
+  [ -n "${list// /}" ] || die "tools: nothing to look for"
+  for n in ${nodes[@]+"${nodes[@]}"}; do node_get "$n"; done   # an unknown name stops here
+  names_or_all ${nodes[@]+"${nodes[@]}"}
+  local look='export PATH="$PATH:/usr/sbin:/sbin"; for t in LIST; do command -v $t >/dev/null 2>&1 || printf "%s " $t; done; echo ok'; look=${look/LIST/$list}
+  for n in "${NAMES[@]}"; do
+    node_state "$n"; miss=""; res=""
+    if [ "$NODEOS" = windows ]; then res=skipped-windows
+    elif [ $ST = out-of-service ]; then res=skipped-out-of-service
+    elif [ $ST = off ] || [ $ST = up-no-ssh ]; then res=skipped-$ST
+    else
+      miss=$(nssh "$look" 2>/dev/null)
+      if [ "${miss##* }" != ok ] && [ "$miss" != ok ]; then res=failed; miss=""; rc=1
+      else miss=${miss%ok}; miss=${miss% }
+        if [ -z "$miss" ]; then res=present
+        elif [ $apply -eq 0 ]; then res=missing
+        elif [ $ST = claimed ] && [ "$C_OWNER" != "$OWNER" ]; then res=skipped-claimed
+        elif [ $ST = busy ] && [ $SELF = 0 ]; then res=skipped-busy
+        elif ! nssh 'sudo -n true' >/dev/null 2>&1; then res=no-sudo; rc=1
+        else
+          nssh "if command -v apt-get >/dev/null; then sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $miss || { sudo -n apt-get update -qq && sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $miss; }; elif command -v dnf >/dev/null; then sudo -n dnf install -y -q $miss; elif command -v pacman >/dev/null; then sudo -n pacman -S --noconfirm --needed $miss; else exit 1; fi" >/dev/null 2>&1
+          if [ "$(nssh "$look" 2>/dev/null)" = ok ]; then res=installed; else res=failed; rc=1; fi
+        fi
+      fi
+    fi
+    [ $JSON -eq 1 ] || echo "$n: $res${miss:+ ($miss)}"
+    items+=("{\"name\":$(js "$n"),\"result\":$(js "$res"),\"tools\":$(js "$miss")}")
+  done
+  if [ $JSON -eq 1 ]; then local IFS=,; printf '{"ok":%s,"nodes":[%s]}\n' "$([ $rc -eq 0 ] && echo true || echo false)" "${items[*]:-}"; fi
+  return $rc
+}
 
 # sync: keep nodes.conf identical on every machine that is on (newest copy wins; nothing is woken, nothing is deleted).
 # Remote location: $MUSTER_REMOTE_DIR (default ~/muster, i.e. where muster is installed on the other machines).
@@ -1263,6 +1302,7 @@ case $sub in
   profile) cmd_profile "$@";;
   poweroff) [ $# -gt 0 ] || die "poweroff: no nodes given"; cmd_poweroff "$@";;
   sync) cmd_sync "$@";;
+  tools) cmd_tools "$@";;
   update) cmd_update "$@";;
   reap) cmd_reap "$@";;
   wol-ok) cmd_wolok "$@";;

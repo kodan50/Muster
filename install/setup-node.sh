@@ -16,6 +16,7 @@
 #                              machine already in it (asked, on a machine with no list yet). Its list is fetched, this
 #                              machine is added, and the machines that are on are updated. Asks once for HOST's password
 #                              unless a key already works. Without --join this machine starts its own list
+#   --no-tools                 do not install the programs jobs commonly need (ffmpeg; MUSTER_TOOLS changes the list)
 #   --yes                      never ask: use the flags and the suggestions. Questions are also skipped without a terminal.
 #   --sudo none|poweroff|all   what root access Muster's logins get without a password (default: all):
 #                                none      no sudo rule
@@ -36,7 +37,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 APPLY=0; KEY=""; IFACE=""; WOL=1; WOL_SET=""; SUDO=all; SUDO_SET=""; PRIO=""; PO=""; YES=0; ATT=""; JOIN=""; FAILED=0; FIX=os; FIX_SET=""; USER_NAME="${SUDO_USER:-$(id -un)}"
 ROOT="${MUSTER_SETUP_ROOT:-}"   # tests write under a temp root and skip the root check
 while [ $# -gt 0 ]; do case $1 in
-  --apply) APPLY=1; shift;; --authorize-key) KEY=${2:-}; shift 2;; --user) USER_NAME=${2:-}; shift 2;;
+  --no-tools) MUSTER_TOOLS=" "; shift;; --apply) APPLY=1; shift;; --authorize-key) KEY=${2:-}; shift 2;; --user) USER_NAME=${2:-}; shift 2;;
   --iface) IFACE=${2:-}; shift 2;; --no-wol) WOL=0; WOL_SET=1; shift;; --wol) WOL=1; WOL_SET=1; shift;;
   --prio) PRIO=${2:-}; shift 2;; --poweroff) PO=${2:-}; shift 2;; --yes|-y) YES=1; shift;; --attended) ATT=yes; shift;; --unattended) ATT=no; shift;;
   --join) JOIN=${2:-}; [ -n "$JOIN" ] || { echo "--join needs a host name or IP address" >&2; exit 2; }; shift 2;;
@@ -136,6 +137,15 @@ if [ "$DESKTOP" = yes ] && [ $PM != none ]; then   # lets idle power-off tell an
   say "  desktop: also xprintidle (keyboard and mouse idle time)"
   case $PM in apt) x="env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq";; dnf) x="dnf install -y -q";; pacman) x="pacman -S --noconfirm --needed";; esac
   act $x xprintidle || say "  could not install xprintidle: this machine will not power itself off while the desktop is logged in"
+fi
+
+# ---- 1b. programs that jobs need here (more can be added later from another machine: muster tools --apply)
+TOOLS="${MUSTER_TOOLS-ffmpeg}"
+for t in $TOOLS; do [[ $t =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || { echo "not a package name: $t" >&2; exit 2; }; done
+if [ -n "${TOOLS// /}" ] && [ $PM != none ]; then
+  say "== 1b. Job tools: $TOOLS"
+  case $PM in apt) x="env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq";; dnf) x="dnf install -y -q";; pacman) x="pacman -S --noconfirm --needed";; esac
+  for t in $TOOLS; do act $x "$t" || say "  could not install $t: jobs that need it will leave this machine out"; done
 fi
 
 # ---- 2. ssh service and firewall

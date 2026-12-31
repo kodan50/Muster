@@ -20,6 +20,8 @@ U=$(id -un); H=$(getent passwd "$U" | cut -d: -f6)
 mkdir -p "$T$H"
 "$S" > "$T/prev.txt" 2>&1; [ ! -e "$T/calls" ] && [ ! -e "$T/etc" ]; ok "preview changes nothing and runs nothing" $?
 "$S" --apply --authorize-key "$T/k.pub" > "$T/out.txt" 2>&1; ok "--apply succeeds" $?
+grep -q "apt-get install -y -qq ffmpeg" "$T/calls"; ok "installs the job tools (ffmpeg)" $?
+: > "$T/c2"; cp "$T/calls" "$T/c2"; : > "$T/calls"; "$S" --apply --yes --no-tools >/dev/null 2>&1; ! grep -q ffmpeg "$T/calls"; ok "--no-tools skips them" $?; cp "$T/c2" "$T/calls"
 grep -q "apt-get install.*openssh-server.*openssh-client.*ethtool" "$T/calls"; ok "installs packages, including the ssh client and ethtool" $?
 grep -q "systemctl enable --now ssh" "$T/calls"; ok "enables the ssh service" $?
 grep -q "^ExecStart=.*ethtool -s $IF wol g" "$T/etc/systemd/system/muster-wol.service"; ok "writes the Wake-on-LAN unit" $?
