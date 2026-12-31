@@ -1,4 +1,14 @@
 # Muster
+
+> [!CAUTION]
+> **Do not actually use this. It is one hell of a security vulnerability.**
+> - By default, `setup-node.sh` gives the Muster user **passwordless root** on each machine.
+> - `muster keys` lets every machine SSH into every other one. Break into one and you have them all.
+> - `muster update` pulls code from GitHub and copies it to the whole cluster. Whoever controls the source it pulls from can run code on your machines.
+> - SSH host keys are trusted on first contact (`accept-new`).
+>
+> I'm not a cop, so I won't stop you. You have been warned.
+
 Wake shut-down servers, check whether they are free, and claim them for jobs that need several machines at once.
 (Formerly "WOLKit".)
 
