@@ -4,6 +4,8 @@
 #                      uses, high; workstations people sit at low.
 #   wol=yes|no         no = never try to wake it (default yes)
 #   poweroff=<min>     this machine powers itself off after that many idle minutes (see `muster reap`); 0/absent = never
+#   store=<folder>     where programs should put big files (models, downloads) on that machine: an absolute path
+#                      without spaces, such as a folder on a large drive. Reported by `muster profile`.
 #   down               out of service: Muster ignores the machine completely (not listed, woken, claimed, used or powered
 #                      off) until the word is removed. Keep the line so its name, address and notes are not lost.
 # Every machine that runs muster, including the one you start from, should be listed and carry the same file (`muster sync`).
