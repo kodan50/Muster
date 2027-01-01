@@ -74,13 +74,15 @@ node_get(){
   [ -n "$l" ] || die "unknown node: $1"
   local rest=""; read -r _ MAC HOST USER rest <<<"$l"; USER="${USER:-$(id -un)}"; HOST="${HOST:-$1}"; NAME=$1
   # optional key=value columns after the four fixed ones: prio=<int> (higher is picked first), wol=yes|no, poweroff=<idle minutes, 0 = never>,
-  # store=<folder on that machine for big files; absolute, no spaces> (Muster only reports it: programs decide what goes there)
+  # store=<root folder on that machine for programs' files; absolute, no spaces>, store-mode=prefer|require (Muster only
+  # reports them; programs that use Muster keep their files there, in a folder of their own name)
   # the word `down` = out of service: Muster leaves the machine alone entirely (not listed, woken, claimed, used or powered off)
-  PRIO=0; WOL=yes; POWEROFF=0; DOWN=0; NODEOS=linux; STORE=""; local kv   # os=windows: see acquire --os
-  for kv in $rest; do case $kv in prio=*) PRIO=${kv#prio=};; wol=*) WOL=${kv#wol=};; os=*) NODEOS=${kv#os=};; poweroff=*) POWEROFF=${kv#poweroff=};; store=*) STORE=${kv#store=};; down) DOWN=1;; esac; done
+  PRIO=0; WOL=yes; POWEROFF=0; DOWN=0; NODEOS=linux; STORE=""; STOREMODE=prefer; local kv   # os=windows: see acquire --os
+  for kv in $rest; do case $kv in prio=*) PRIO=${kv#prio=};; wol=*) WOL=${kv#wol=};; os=*) NODEOS=${kv#os=};; poweroff=*) POWEROFF=${kv#poweroff=};; store=*) STORE=${kv#store=};; store-mode=*) STOREMODE=${kv#store-mode=};; down) DOWN=1;; esac; done
   [[ $PRIO =~ ^-?[0-9]+$ ]] || PRIO=0
   [[ $POWEROFF =~ ^[0-9]+$ ]] || POWEROFF=0
   [[ -z $STORE || $STORE =~ ^/[A-Za-z0-9._/+-]+$ ]] || die "$1: store= must be an absolute path of letters, digits and . _ - + /"
+  [ "$STOREMODE" = require ] || STOREMODE=prefer
   find_self
 }
 # find_self: SELF=1 if this machine is the node just read (its address or MAC is one of ours). MUSTER_SELF=<name|none> overrides (tests).
@@ -443,10 +445,12 @@ profile_json(){ # uses PROF, PROF_LIVE, NAME, HOST
     jl=""; if [ "$jobs" != "*" ]; then local IFS=,; for fj in $jobs; do jl+="${jl:+,}$(js "$fj")"; done; unset IFS; fi
     fl+="${fl:+,}{\"id\":$(js "$id"),\"since\":$(num "$ep"),\"gpu\":$([ "$gpu" = "-" ] && echo null || num "$gpu"),\"for\":[$jl],\"by\":$(js "$by"),\"reason\":$(js "$reason")}"; done
   local rg=null; [[ ${PROF[ram_mb]:-} =~ ^[0-9]+$ ]] && rg=$(awk -v m="${PROF[ram_mb]}" 'BEGIN{printf "%.1f", m/1024}')
-  printf '{"name":%s,"host":%s,"online":%s,"cached":%s,"seen":%s,"cpu":%s,"threads":%s,"ram_gb":%s,"ram_mb":%s,"ram_free_mb":%s,"disk_free_gb":%s,"os":%s,"kernel":%s,"python":%s,"gpus":[%s],"cuda":%s,"flags":[%s],"net_mbps":%s,"tools":[%s],"prio":%s,"wol":%s,"poweroff_min":%s,"store":%s}' \
+  local sok=null sfree=null   # measured now or not at all: a remembered answer about a drive would mislead
+  if [ -n "$STORE" ] && [ $PROF_LIVE = 1 ]; then store_state; sok=$STORE_OK; sfree=$(num "$STORE_FREE"); fi
+  printf '{"name":%s,"host":%s,"online":%s,"cached":%s,"seen":%s,"cpu":%s,"threads":%s,"ram_gb":%s,"ram_mb":%s,"ram_free_mb":%s,"disk_free_gb":%s,"os":%s,"kernel":%s,"python":%s,"gpus":[%s],"cuda":%s,"flags":[%s],"net_mbps":%s,"tools":[%s],"prio":%s,"wol":%s,"poweroff_min":%s,"store":%s,"store_mode":%s,"store_ok":%s,"store_free_gb":%s}' \
     "$(js "$NAME")" "$(js "$HOST")" "$([ $PROF_LIVE = 1 ] && echo true || echo false)" "$([ $PROF_LIVE = 1 ] && echo false || echo true)" "$(num "${PROF[seen]:-}")" \
     "$(js "${PROF[cpu]:-}")" "$(num "${PROF[threads]:-}")" "$rg" "$(num "${PROF[ram_mb]:-}")" "$(num "${PROF[ram_free_mb]:-}")" "$(num "${PROF[disk_free_gb]:-}")" \
-    "$(js "${PROF[os]:-}")" "$(js "${PROF[kernel]:-}")" "$(js "${PROF[python]:-}")" "$gl" "$([ -n "${PROF[cuda]:-}" ] && js "${PROF[cuda]}" || echo null)" "$fl" "$(num "${PROF[net_mbps]:-}")" "$tl" "$PRIO" "$(js "$WOL")" "$POWEROFF" "$([ -n "$STORE" ] && js "$STORE" || echo null)"
+    "$(js "${PROF[os]:-}")" "$(js "${PROF[kernel]:-}")" "$(js "${PROF[python]:-}")" "$gl" "$([ -n "${PROF[cuda]:-}" ] && js "${PROF[cuda]}" || echo null)" "$fl" "$(num "${PROF[net_mbps]:-}")" "$tl" "$PRIO" "$(js "$WOL")" "$POWEROFF" "$([ -n "$STORE" ] && js "$STORE" || echo null)" "$([ -n "$STORE" ] && js "$STOREMODE" || echo null)" "$sok" "$sfree"
 }
 # profile --table: short names, aligned columns. short_gpu drops chips that only drive a screen (prints nothing for them).
 short_cpu(){ sed -E 's/\((R|TM|tm)\)//g; s/ *@.*$//; s/ [A-Za-z0-9]+-Core Processor//; s/ CPU( |$)/\1/; s/^(Intel|AMD) +//; s/  +/ /g' <<<"$1"; }
@@ -492,6 +496,7 @@ cmd_profile(){
         local rg; rg=$(awk -v m="${PROF[ram_mb]:-0}" 'BEGIN{printf "%.0f", m/1024}')
         local gt="" g i=0 fc; flags_of_prof; local IFS=';'; for g in ${PROF[gpus]:-}; do gpu_fields "$g"; gt+="${gt:+; }$G_NAME${G_MEM:+ ($(awk -v m="$G_MEM" 'BEGIN{printf "%.0f", m/1024}') GB)}$(flag_hits "$i" "" && echo ' [FLAGGED]')"; i=$((i+1)); done; unset IFS
         fc=${#FLAGLINES[@]}
+        if [ -n "$STORE" ] && [ $PROF_LIVE = 1 ]; then store_state; [ $STORE_OK = true ] || gt+="  (store $STORE NOT AVAILABLE)"; fi
         printf '%-*s %-6s %2s thr %4s GB  %-34s gpu: %s%s\n' "$NW" "$n" "$([ $PROF_LIVE = 1 ] && echo live || echo cached)" "${PROF[threads]:-?}" "$rg" "${PROF[cpu]:-?}" "${gt:-none}" "$([ "$fc" -gt 0 ] && echo "  ($fc fault flag(s): muster flags $n)")"
       fi
     else
@@ -938,21 +943,35 @@ cmd_whoami(){
   return 1
 }
 
-# store [NODE]: the store= folder of that machine, or of this one. Local only (nodes.conf). Prints nothing if it has none.
-# store NODE PATH | NODE --none: set or remove it, then copy nodes.conf to the machines that are on. NODE must be on to set
+# store_state [local]: sets STORE_OK (true|false) and STORE_FREE (GB or empty) for the node just read. The marker file tells the
+# real folder from an empty one left behind by a drive that is not mounted.
+store_state(){
+  local cmd="if [ -f $STORE/.muster-store ] && [ -w $STORE ]; then echo ok; df -Pk $STORE | awk 'NR==2{print int(\$4/1048576)}'; else echo no; fi" out
+  if [ "${1:-}" = local ] || [ "$SELF" = 1 ]; then out=$(bash -c "$cmd" 2>/dev/null); else out=$(nssh "$cmd" 2>/dev/null); fi
+  STORE_OK=false; STORE_FREE=""
+  [ "${out%%$'\n'*}" != ok ] || { STORE_OK=true; STORE_FREE=${out#*$'\n'}; }
+}
+# store [NODE]: the store= folder of that machine, or of this one. Prints nothing if it has none. --json adds the mode and
+# whether the folder is there now.
+# store NODE PATH [--require|--prefer] | NODE --none: set or remove it, then copy nodes.conf to the machines that are on. NODE must be on to set
 # it, so the folder can be checked there. Nothing is moved: that is up to the programs that read it.
 cmd_store(){
   local n name=${1:-} s=""
+  local mode=prefer there=null
   if [ $# -gt 1 ]; then store_set "$@"; return; fi
-  if [ -n "$name" ]; then node_get "$name"; s=$STORE
-  else while read -r n; do node_get "$n"; [ $SELF = 1 ] || continue; name=$n; s=$STORE; break; done < <(all_nodes); fi
-  if [ $JSON -eq 1 ]; then printf '{"ok":true,"name":%s,"store":%s}\n' "$([ -n "$name" ] && js "$name" || echo null)" "$([ -n "$s" ] && js "$s" || echo null)"
+  if [ -n "$name" ]; then node_get "$name"; s=$STORE; mode=$STOREMODE
+  else while read -r n; do node_get "$n"; [ $SELF = 1 ] || continue; name=$n; s=$STORE; mode=$STOREMODE; break; done < <(all_nodes); fi
+  if [ $JSON -eq 1 ]; then
+    if [ -n "$s" ]; then STORE=$s; if [ "$SELF" = 1 ] || { is_up && nssh true 2>/dev/null; }; then store_state; there=$STORE_OK; fi; fi
+    printf '{"ok":true,"name":%s,"store":%s,"mode":%s,"available":%s}\n' "$([ -n "$name" ] && js "$name" || echo null)" "$([ -n "$s" ] && js "$s" || echo null)" "$([ -n "$s" ] && js "$mode" || echo null)" "$there"
   elif [ -n "$s" ]; then echo "$s"; fi
 }
 store_set(){
-  local name=$1 path=$2 synced
-  [ $# -eq 2 ] || die "usage: muster store NODE PATH | NODE --none"
+  local name=$1 path=$2 synced mode="" a
+  shift 2
+  for a in "$@"; do case $a in --require) mode=require;; --prefer) mode=prefer;; *) die "usage: muster store NODE PATH [--require|--prefer] | NODE --none";; esac; done
   node_get "$name"
+  [ -n "$mode" ] || mode=$STOREMODE
   if [ "$path" = --none ]; then path=""
   else
     path=${path%/}
@@ -960,15 +979,16 @@ store_set(){
     is_up && nssh true 2>/dev/null || die "store: $name cannot be reached, so the folder cannot be checked (muster wake $name)"
     nssh "if [ -e $path ]; then [ -d $path ] && [ -w $path ]; else p=\$(dirname $path); [ -d \$p ] && [ -w \$p ]; fi" 2>/dev/null ||
       die "store: on $name, $path is not a folder you can write to, and cannot be made (is the drive mounted?)"
+    nssh "mkdir -p $path && touch $path/.muster-store" 2>/dev/null || die "store: could not make $path on $name"
   fi
   # another machine may hold a newer list: take it first, or the next sync would undo this change
   synced=$(JSON=1; cmd_sync) || die "store: the machine lists do not agree; run muster sync and sort that out first"
   local was; was=$(stat -c %Y "$CONF"); cp -p "$CONF" "$CONF.bak"
-  awk -v n="$name" -v p="$path" '$1==n && $0!~/^#/ { cr=sub(/\r$/,""); gsub(/[ \t]+store=[^ \t]*/,""); if (p!="") $0=$0 " store=" p; if (cr) $0=$0 "\r" } {print}' "$CONF.bak" > "$CONF"
+  awk -v n="$name" -v p="$path" -v m="$mode" '$1==n && $0!~/^#/ { cr=sub(/\r$/,""); gsub(/[ \t]+store(-mode)?=[^ \t]*/,""); if (p!="") $0=$0 " store=" p; if (p!="" && m=="require") $0=$0 " store-mode=require"; if (cr) $0=$0 "\r" } {print}' "$CONF.bak" > "$CONF"
   [ "$(stat -c %Y "$CONF")" -gt "$was" ] || touch -d "@$((was+1))" "$CONF"   # sync goes by date: this one must be newer
   synced=$(JSON=1; cmd_sync) || echo "muster: store: set here, but not copied everywhere; run muster sync" >&2
-  if [ $JSON -eq 1 ]; then printf '{"ok":true,"name":%s,"store":%s}\n' "$(js "$name")" "$([ -n "$path" ] && js "$path" || echo null)"
-  elif [ -n "$path" ]; then echo "$name: store=$path"
+  if [ $JSON -eq 1 ]; then printf '{"ok":true,"name":%s,"store":%s,"mode":%s}\n' "$(js "$name")" "$([ -n "$path" ] && js "$path" || echo null)" "$([ -n "$path" ] && js "$mode" || echo null)"
+  elif [ -n "$path" ]; then echo "$name: store=$path ($mode)"
   else echo "$name: store removed (what programs already put there stays there)"; fi
 }
 

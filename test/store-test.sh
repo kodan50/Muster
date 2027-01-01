@@ -30,6 +30,12 @@ grep -q "store=$T/drive/gwb" "$T/remote/nodes.conf"; ok "the list is copied to t
 "$M" store a relative >/dev/null 2>&1; [ $? -ne 0 ]; ok "setting a relative path is refused" $?
 touch "$T/off/127.0.0.2"; "$M" store a "$T/drive/gwb" >/dev/null 2>&1; [ $? -ne 0 ]; ok "a machine that is off is not changed" $?
 rm -f "$T/off/"*
+"$M" store a "$T/drive/gwb" --require >/dev/null; [ -f "$T/drive/gwb/.muster-store" ]; ok "setting it makes the folder and its marker" $?
+"$M" store a --json | jq_ "d['mode'], d['available']" | grep -qx "require True"; ok "--json gives the mode and that it is there" $?
+"$M" profile a --json | jq_ "d['nodes'][0]['store_ok'], d['nodes'][0]['store_mode'], d['nodes'][0]['store_free_gb'] > 0" | grep -qx "True require True"; ok "profile reports a folder that is there" $?
+rm "$T/drive/gwb/.muster-store"; "$M" profile a --json | jq_ "d['nodes'][0]['store_ok']" | grep -qx False; ok "without its marker it counts as not there" $?
+"$M" flag a --for storage --by GenerativeWorkbench --reason "store is not mounted" >/dev/null; "$M" profile a --json | jq_ "d['nodes'][0]['flags'][0]['for']" | grep -qx "\['storage'\]"; ok "a storage flag is carried in the profile" $?
+"$M" store a "$T/drive/gwb" --prefer >/dev/null; ! grep -q store-mode "$MUSTER_CONF"; ok "--prefer drops the mode" $?
 "$M" store a --none >/dev/null; [ -z "$("$M" store a)" ]; ok "--none removes it" $?
 sed -i 's#store=[^ ]*#store=relative/path#' "$MUSTER_CONF"
 "$M" store >/dev/null 2>&1; [ $? -ne 0 ]; ok "a path that is not absolute is refused" $?

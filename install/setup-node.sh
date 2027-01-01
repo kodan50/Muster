@@ -17,6 +17,8 @@
 #                              machine is added, and the machines that are on are updated. Asks once for HOST's password
 #                              unless a key already works. Without --join this machine starts its own list
 #   --no-tools                 do not install the programs jobs commonly need (ffmpeg; MUSTER_TOOLS changes the list)
+#   --store DIR                root folder for the files of programs that use Muster (asked); --require-store: they may
+#                              write nowhere else
 #   --yes                      never ask: use the flags and the suggestions. Questions are also skipped without a terminal.
 #   --sudo none|poweroff|all   what root access Muster's logins get without a password (default: all):
 #                                none      no sudo rule
@@ -34,18 +36,21 @@
 # a Muster checkout; then writes this machine's line into ~/muster/nodes.conf (and with --join into the cluster's). It never powers anything off.
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
-APPLY=0; KEY=""; IFACE=""; WOL=1; WOL_SET=""; SUDO=all; SUDO_SET=""; PRIO=""; PO=""; YES=0; ATT=""; JOIN=""; FAILED=0; FIX=os; FIX_SET=""; USER_NAME="${SUDO_USER:-$(id -un)}"
+APPLY=0; KEY=""; IFACE=""; WOL=1; WOL_SET=""; SUDO=all; SUDO_SET=""; PRIO=""; PO=""; YES=0; ATT=""; JOIN=""; STORE=""; STOREMODE=prefer; FAILED=0; FIX=os; FIX_SET=""; USER_NAME="${SUDO_USER:-$(id -un)}"
 ROOT="${MUSTER_SETUP_ROOT:-}"   # tests write under a temp root and skip the root check
 while [ $# -gt 0 ]; do case $1 in
   --no-tools) MUSTER_TOOLS=" "; shift;; --apply) APPLY=1; shift;; --authorize-key) KEY=${2:-}; shift 2;; --user) USER_NAME=${2:-}; shift 2;;
   --iface) IFACE=${2:-}; shift 2;; --no-wol) WOL=0; WOL_SET=1; shift;; --wol) WOL=1; WOL_SET=1; shift;;
   --prio) PRIO=${2:-}; shift 2;; --poweroff) PO=${2:-}; shift 2;; --yes|-y) YES=1; shift;; --attended) ATT=yes; shift;; --unattended) ATT=no; shift;;
   --join) JOIN=${2:-}; [ -n "$JOIN" ] || { echo "--join needs a host name or IP address" >&2; exit 2; }; shift 2;;
+  --store) STORE=${2:-}; shift 2;; --require-store) STOREMODE=require; shift;;
   --sudo) SUDO=${2:-}; SUDO_SET=1; shift 2;; --fix) FIX=${2:-}; FIX_SET=1; shift 2;; *) echo "unknown option: $1" >&2; exit 2;; esac; done
 case $SUDO in none|poweroff|all) ;; *) echo "--sudo must be none, poweroff or all" >&2; exit 2;; esac
 case $FIX in none|os|bios) ;; *) echo "--fix must be none, os or bios" >&2; exit 2;; esac
 [[ -z $PRIO || $PRIO =~ ^[0-9]+$ ]] || { echo "--prio must be a whole number" >&2; exit 2; }
 [[ -z $PO || $PO =~ ^[0-9]+$ ]] || { echo "--poweroff must be a whole number of minutes (0 = never)" >&2; exit 2; }
+good_store(){ [[ $1 =~ ^/[A-Za-z0-9._/+-]+$ ]]; }
+[ -z "$STORE" ] || good_store "$STORE" || { echo "--store must be an absolute path of letters, digits and . _ - + /" >&2; exit 2; }
 [[ $USER_NAME =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "odd user name: $USER_NAME" >&2; exit 2; }
 if [ $APPLY -eq 1 ] && [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then echo "run with sudo for --apply" >&2; exit 1; fi
 getent passwd "$USER_NAME" >/dev/null || { echo "no such user on this machine: $USER_NAME" >&2; exit 2; }
@@ -111,6 +116,14 @@ fi
 if [ -z "$FIX_SET" ] && [ $ASK -eq 1 ] && [ $WOL -eq 1 ]; then
   ask "  If settings block Wake-on-LAN: none (only report), os (fix system settings) or bios (also change BIOS settings, Dell)" "$FIX"
   case $REPLY in none|os|bios) FIX=$REPLY;; *) say "  not one of those: keeping $FIX";; esac
+fi
+if [ -z "$STORE" ] && [ $ASK -eq 1 ]; then
+  echo "  Programs that use Muster can keep their files under one root folder, such as on a large drive. Drives here:"
+  df -h --output=avail,target -x tmpfs -x devtmpfs -x efivarfs 2>/dev/null | sed 's/^/    /'
+  read -r -p "  Root folder for those files (empty = none): " STORE || STORE=""
+  STORE=${STORE%/}
+  if [ -n "$STORE" ] && ! good_store "$STORE"; then echo "not an absolute path without spaces: $STORE" >&2; exit 2; fi
+  if [ -n "$STORE" ]; then ask "  May programs also write elsewhere? (y/n)" y; case $REPLY in n|N|no|NO|No) STOREMODE=require;; esac; fi
 fi
 if [ -z "$JOIN" ] && [ $ASK -eq 1 ] && [ ! -f "$HOME_DIR/muster/nodes.conf" ]; then
   read -r -p "  Joining an existing cluster? IP or name of a machine in it (empty = this is the first): " JOIN || JOIN=""
@@ -292,6 +305,14 @@ else say "  this script is not inside a Muster checkout: from a machine that has
 [ $WOL -eq 1 ] || PO=0   # idle power-off needs a way to wake the machine again
 HN=$(hostname | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-')
 OPTS="prio=$PRIO wol=$([ $WOL -eq 1 ] && echo yes || echo no)"; [ "$PO" -gt 0 ] && OPTS="$OPTS poweroff=$PO"
+if [ -n "$STORE" ]; then
+  OPTS="$OPTS store=$STORE"; [ $STOREMODE = require ] && OPTS="$OPTS store-mode=require"
+  STORE_AT="$ROOT$STORE"
+  # only the folder itself is made: a missing parent usually means the drive is not mounted
+  if [ ! -d "$STORE_AT" ] && [ ! -d "$(dirname "$STORE_AT")" ]; then say "  store: $(dirname "$STORE") is not there (is the drive mounted?): folder not made"; FAILED=1
+  elif [ $APPLY -eq 1 ]; then mkdir -p "$STORE_AT" && touch "$STORE_AT/.muster-store" && own "$STORE_AT" "$STORE_AT/.muster-store"; say "  store: $STORE is ready"
+  else say "  would make $STORE for programs' files"; fi
+fi
 LINE="$HN  ${MAC:-<mac>}  ${IP:-<ip>}  $USER_NAME  $OPTS"
 CONF="$HOME_DIR/muster/nodes.conf"; RD="${MUSTER_REMOTE_DIR:-muster}"
 DEST=""; [ -z "$JOIN" ] || case $JOIN in *@*) DEST=$JOIN;; *) DEST="$USER_NAME@$JOIN";; esac
