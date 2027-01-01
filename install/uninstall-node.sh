@@ -41,13 +41,21 @@ if [ -f "$ROOT/etc/tlp.conf.muster-bak" ]; then
 fi
 
 downloaded=(); for d in "$HOME_DIR"/Downloads/Muster-*; do [ -d "$d" ] && [ -f "$d/muster" ] && downloaded+=("$d"); done
-for folder in "$HOME_DIR/muster" "$HOME_DIR/Downloads/Muster" ${downloaded[@]+"${downloaded[@]}"}; do
+for folder in "$HOME_DIR/muster" "$HOME_DIR/muster-src" "$HOME_DIR/Downloads/Muster" ${downloaded[@]+"${downloaded[@]}"}; do
   if [ -e "$folder/.git" ] && [ -n "$(git -c safe.directory="$folder" -C "$folder" status --porcelain 2>&1)" ]; then
     echo "KEPT $folder: it has uncommitted changes"
+  elif [ -e "$folder/.git" ] && [ -n "$(git -c safe.directory="$folder" -C "$folder" log --branches --not --remotes --oneline 2>&1)" ]; then
+    echo "KEPT $folder: it has commits that were never pushed"
   else drop "$folder"; fi
 done
-drop "$HOME_DIR/.cache/muster-src"; drop "$HOME_DIR/.cache/muster-cluster"; drop "$HOME_DIR/.cache/muster-roll"
+for d in "$HOME_DIR"/.cache/muster-src*; do drop "$d"; done   # one per branch
+drop "$HOME_DIR/.cache/muster-cluster"; drop "$HOME_DIR/.cache/muster-roll"
 drop "$HOME_DIR/.muster"; drop "$ROOT/tmp/muster.claim"; drop "$ROOT/tmp/muster.lock"
+
+# the "muster" command link
+LINK="$HOME_DIR/.local/bin/muster"
+if [ -L "$LINK" ]; then case $(readlink "$LINK") in */muster)
+  if [ $APPLY -eq 1 ]; then rm -f -- "$LINK"; echo "removed $LINK"; else echo "would remove $LINK"; fi;; esac; fi
 
 # Login keys that Muster added (they are marked), last so a failure above leaves you a way in.
 AUTH="$HOME_DIR/.ssh/authorized_keys"; MARKED=' (muster-setup|muster:[^ ]*)$'

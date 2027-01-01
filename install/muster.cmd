@@ -18,7 +18,7 @@ if "%MUSTER_GATEWAY%"=="" if exist "%USERPROFILE%\.muster\gateway" set /p MUSTER
 rem Native mode: this PC runs Muster itself under MSYS2 (setup-windows.ps1 -Native). The commands that copy the cluster's
 rem code or keys around, or act on the machine they run on, still go to the gateway.
 if not exist "%USERPROFILE%\.muster\native" goto :viagateway
-for %%C in (sync update keys reap) do if /I "%1"=="%%C" goto :viagateway
+for %%C in (sync update keys reap uninstall) do if /I "%1"=="%%C" goto :viagateway
 set /p MUSTER_MSYS=<"%USERPROFILE%\.muster\native"
 if not exist "%MUSTER_MSYS%\usr\bin\flock.exe" goto :nomsys
 set MSYS=noglob
@@ -43,7 +43,10 @@ if /I "%1"=="sync" for %%A in (%*) do if /I "%%A"=="--code" goto :nocode
 rem doctor also tests THIS PC's own key against each machine, which the gateway cannot do for it.
 if /I "%1"=="doctor" if exist "%~dp0muster-doctor.ps1" goto :doctor
 rem MUSTER_CALLER tells Muster which PC is really asking: claims and status then name this PC, not the gateway.
-ssh -o BatchMode=yes -o ConnectTimeout=10 %MUSTER_GATEWAY% MUSTER_CALLER=%COMPUTERNAME% %MUSTER_GATEWAY_BIN% %*
+rem uninstall asks for a sudo password on the machine, which needs a terminal.
+set "TTY="
+if /I "%1"=="uninstall" set "TTY=-t"
+ssh %TTY% -o BatchMode=yes -o ConnectTimeout=10 %MUSTER_GATEWAY% MUSTER_CALLER=%COMPUTERNAME% %MUSTER_GATEWAY_BIN% %*
 exit /b %ERRORLEVEL%
 :doctor
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0muster-doctor.ps1" %*

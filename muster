@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # muster - wake nodes, check availability, claim them for multi-server jobs.
-# Usage: muster init [SOURCE] | notes [add|list] ... | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [--table] [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
+# Usage: muster init [SOURCE] | notes [add|list] ... | uninstall [NODE|ADDRESS] [--apply] [--offline] [--force] | wakes [NODE...] | flag NODE --reason T [--gpu N] [--for JOBS] | unflag NODE ID|--all | flags [NODE] | renew NODE... [-t SECONDS] | doctor [node...] | authorize [KEY] [--apply] | list | whoami | acquire [-n N] [--only a,b] [--min-threads T] [--min-ram-gb G] [--need-gpu] [--os linux|windows|any] | sync [--code] | tools [--apply] [--install "PKG ..."] [node...] | update [--no-wake] | reap [--apply] | wol-ok <node> | poweroff <node...> | profile [--table] [node...] | keys [--apply] | wake <node...> | status [node...] | claim <node...> [-j job] [-t ttl_s] | release <node...> [-f] | run <nodes,csv> -- cmd
 # Add --json to wake, status, claim, release, list for machine-readable output (one JSON object on stdout).
 # Exit codes: 0 ok | 1 not available (claimed, or release refused) | 2 usage or config error | 4 node unreachable / wake timeout
 set -u
@@ -53,7 +53,7 @@ case ${1:-} in ""|help|-h|--help) usage; exit 2;; esac
 # No nodes.conf yet. Only a person at a terminal running a real command is asked where the list is (`init`, below);
 # a program (--json, whoami, the app hook, no terminal, MUSTER_NO_PROMPT=1) gets the same error as always, never a prompt.
 BOOT=0
-if [ ! -r "$CONF" ] && [ "${1:-}" != init ]; then
+if [ ! -r "$CONF" ] && [ "${1:-}" != init ] && [ "${1:-}" != uninstall ]; then
   if [ -t 0 ] && [ -t 1 ] && [ -t 2 ] && [ $JSON -eq 0 ] && [ -z "${MUSTER_NO_PROMPT:-}" ] && [ -n "${1:-}" ] && [ "${1:-}" != whoami ]; then BOOT=1
   else die "no config at $CONF (copy nodes.conf.example, or run: muster init PATH-or-OWNER/REPO)"; fi
 fi
@@ -992,6 +992,78 @@ store_set(){
   else echo "$name: store removed (what programs already put there stays there)"; fi
 }
 
+# uninstall [NODE|[user@]ADDRESS] [--apply] [--offline] [--force]: take Muster off a machine (without one: this machine) and
+# out of the cluster: its nodes.conf line on every machine that is on, and the login key Muster gave it on the others. Preview
+# unless --apply. --offline: it is gone or off, so only take it out of the cluster. --force: even if a job has claimed it.
+cmd_uninstall(){
+  local what="" apply=0 offline=0 force=0 a name="" dest="" here=0 user="" key="" n labels act res tmp synced was listed=0
+  local SUDO=${MUSTER_SUDO-sudo} script="$DIR/install/uninstall-node.sh" usage="usage: muster uninstall [NODE|[user@]ADDRESS] [--apply] [--offline] [--force]"
+  for a in "$@"; do case $a in --apply) apply=1;; --offline) offline=1;; --force) force=1;; -*) die "$usage";; *) [ -z "$what" ] && what=$a || die "$usage";; esac; done
+  [ -f "$script" ] || die "uninstall: $script is missing (run muster update first)"
+  [[ -z $what || $what =~ ^([a-z_][a-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "$usage"
+  # which machine: by name, else by address; without one, the line that is this machine
+  if [ -r "$CONF" ]; then
+    if [ -n "$what" ]; then name=$(awk -v w="${what#*@}" '$1!~/^#/ && ($1==w || $3==w) {print $1; exit}' "$CONF")
+    else while read -r n; do node_get "$n"; [ $SELF = 1 ] && { name=$n; break; }; done < <(all_nodes_every); fi
+  fi
+  if [ -n "$name" ]; then node_get "$name"; listed=1; here=$SELF; user=$USER; dest="$USER@$HOST"
+  elif [ -z "$what" ]; then here=1; user=$(id -un)
+  else dest=$what; [[ $dest == *@* ]] || dest="$(id -un)@$dest"; user=${dest%@*}; fi
+  local label=${name:-${what:-this machine}}
+  on_it(){ if [ $here = 1 ]; then bash -c "$1"; else $SSH "$dest" "$1"; fi; }
+  if [ $offline = 0 ]; then
+    on_it true >/dev/null 2>&1 || die "uninstall: $label cannot be reached (--offline takes it out of the cluster without touching it)"
+    if [ $force = 0 ] && on_it "[ -d ${MUSTER_SETUP_ROOT:-}/tmp/muster.claim ]" 2>/dev/null; then die "uninstall: $label is claimed by a job (--force to remove it anyway)"; fi
+    key=$(on_it 'cat ~/.ssh/id_ed25519.pub 2>/dev/null' 2>/dev/null | awk 'NR==1 && $1=="ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ {print $2}')
+  fi
+  # lines Muster added (and only those) that are this machine's: by its label, or by its key
+  labels=$(printf '%s\n' "$name" "${dest#*@}" | grep . | sed 's/\./\\./g' | paste -sd'|' -)
+  local match="( muster:($labels)\$)"; [ -z "$key" ] || match="$match|(^ssh-ed25519 ${key//+/\\+} (muster:[^ ]*|muster-setup)\$)"
+  [ -n "$labels" ] || match='^$a'
+
+  echo "== $label${dest:+ ($dest)}: Muster on the machine"
+  if [ $offline = 1 ]; then echo "left alone (--offline)"
+  elif [ $here = 1 ]; then
+    if [ $apply = 1 ]; then [ -z "$SUDO" ] || $SUDO -v || die "uninstall: sudo is needed; nothing was changed"
+    else bash "$script" --user "$user" || die "uninstall: preview failed"; fi
+  else
+    tmp=$($SSH "$dest" 'mktemp /tmp/muster-uninstall.XXXXXX') && $SSH "$dest" "cat > $tmp" < "$script" || die "uninstall: could not copy the uninstaller to $label"
+    if [ $apply = 1 ]; then
+      local tty=(); [ -t 0 ] && tty=(-t)
+      if ! $SSH "${tty[@]}" "$dest" "${SUDO:+$SUDO }bash $tmp --apply --user $user$([ $force = 1 ] && echo ' --force'); s=\$?; rm -f $tmp; exit \$s"; then
+        die "uninstall: it failed on $label and the cluster was not changed. If sudo could not ask for a password, run this from a terminal: ssh -t $dest sudo bash $tmp --apply"; fi
+    else $SSH "$dest" "bash $tmp --user $user; s=\$?; rm -f $tmp; exit \$s" || die "uninstall: preview failed on $label"; fi
+  fi
+
+  if [ $listed = 1 ]; then
+    echo "== the cluster list"
+    if [ $apply = 1 ]; then
+      synced=$(JSON=1; cmd_sync) || die "uninstall: the machine lists do not agree; run muster sync, sort that out, then: muster uninstall $name --offline --apply"
+      was=$(stat -c %Y "$CONF"); cp -p "$CONF" "$CONF.bak"
+      awk -v n="$name" '$1!=n' "$CONF.bak" > "$CONF"
+      [ "$(stat -c %Y "$CONF")" -gt "$was" ] || touch -d "@$((was+1))" "$CONF"
+      JSON=0 cmd_sync || echo "muster: uninstall: not every machine has the new list yet: run muster sync when they are on" >&2
+      echo "removed $name from the list"
+    else echo "would remove $name from nodes.conf on every machine that is on"; fi
+    echo "== Muster's login keys for it on the other machines"
+    while read -r n; do
+      [ "$n" != "$name" ] || continue
+      node_get "$n"
+      act="f=~/.ssh/authorized_keys; [ -f \$f ] && grep -qE '$match' \$f || exit 0; "
+      if [ $apply = 1 ]; then act+="sed -i -E '\\#$match#d' \$f && echo removed"; else act+="echo would remove"; fi
+      if is_up && res=$(nssh "$act" </dev/null 2>/dev/null); then [ -z "$res" ] || echo "$n: $res"
+      else echo "$n: not reachable, its key for $name is still there"; fi
+    done < <(all_nodes)
+    echo "If you keep a master nodes.conf in a repository, take $name out there too, or muster update could bring it back."
+  else [ -z "$what" ] || echo "$label is not in nodes.conf: no list to change"; fi
+
+  if [ $here = 1 ] && [ $offline = 0 ] && [ $apply = 1 ]; then   # last: it removes this script too
+    echo "== removing Muster here"
+    exec ${SUDO:+$SUDO} bash "$script" --apply --user "$user" $([ $force = 1 ] && echo --force)
+  fi
+  [ $apply = 1 ] || echo "(preview: nothing was changed; add --apply)"
+}
+
 # ---- fault flags: a tool (or a person) that finds a machine or one of its GPUs misbehaving records it here, so that
 # `acquire` stops offering it. Muster only stores and enforces what it is told; it never flags anything itself and a flag
 # is only cleared by `unflag`. Kept on the machine in ~/.muster/flags.tsv (tab separated: id epoch gpu jobs reporter
@@ -1383,6 +1455,7 @@ case $sub in
   init) cmd_init "$@";;
   wakes) cmd_wakes "$@";;
   notes) cmd_notes "$@";;
+  uninstall) cmd_uninstall "$@";;
   flag) cmd_flag "$@";;
   unflag) cmd_unflag "$@";;
   flags) cmd_flags "$@";;
